@@ -1,0 +1,143 @@
+{
+  "spec": "specs/0001-lead-whatsapp-twilio-send.md",
+  "to": "Approved",
+  "at": "2026-11-17T17:41:22.551Z",
+  "baseBranch": "main",
+  "baseRev": "c01aa92e48b09c2dd5d3cabe94e4d85b05c32b02",
+  "attested": {
+    "by": "Satyanarayana <satyanarayana.p@motivitylabs.com>",
+    "at": "2026-11-17T17:41:22.544Z",
+    "text": "Human approved in conversation by choosing 'Approve the spec' after reading the summary; spec went through three adversarial spec-reviewer passes (all blockers fixed, revisions 2-4). Section 8 holds only Phase 2/3 work, a deferred admin action, a separate payment-reminder spec and an automation-settings hardening item - all already out of scope in section 2, none changes this spec's API, data model, error codes or boundaries.",
+    "mode": "human"
+  },
+  "acceptedDrift": null,
+  "contract": {
+    "v": 2,
+    "criteria": [
+      {
+        "id": "AC-1",
+        "text": "Given a template, when it's created or edited with `twilioContentSid` = `HX` + 32 hex, then it's saved and returned by GET and PUT (with the `message` alias); any other non-empty value gives 400 and nothing is saved; `null`/`''` is stored as NULL or clears it; PUT on an unknown id gives 404.",
+        "head": "Given a template, when it's created or edited with `twilioContentSid` = `HX` + 32 hex, then it's saved and returned by GET and PUT (with the `message` alias); any other non-empty value gives 400 and nothing is saved; `null`/`''` is stored as NULL or clears it; PUT on an unknown id gives 404."
+      },
+      {
+        "id": "AC-10",
+        "text": "Given Twilio rejects synchronously (400, code 21211), then the row is `failed`, it's retryable, and the run continues. Given the request times out, or Twilio answers 502 with a non-JSON body, then the row is `failed` with `TIMEOUT` or `HTTP_502`, the run continues, and neither Send nor Retry ever resends that phone + SID.",
+        "head": "Given Twilio rejects synchronously (400, code 21211), then the row is `failed`, it's retryable, and the run continues. Given the request times out, or Twilio answers 502 with a non-JSON body, then the row is `failed` with `TIMEOUT` or `HTTP_502`, the run continues, and neither Send nor Retry ever resends that phone + SID."
+      },
+      {
+        "id": "AC-11",
+        "text": "Given Twilio answers 401/20003 on the first of 3 rows, then all 3 rows are `failed` with the auth error and Twilio receives exactly 1 send request. Given 429/20429, the current and remaining rows become `deferred` with `Twilio rate limit`.",
+        "head": "Given Twilio answers 401/20003 on the first of 3 rows, then all 3 rows are `failed` with the auth error and Twilio receives exactly 1 send request. Given 429/20429, the current and remaining rows become `deferred` with `Twilio rate limit`."
+      },
+      {
+        "id": "AC-12",
+        "text": "Given `lead_whatsapp_daily_limit = 3` and attempts at −1 h (that row later `failed` 63016), −2 h (`sent`) and −25 h, when 3 sendable leads are sent, then `usedLast24h = 2`, 202 reports `queued:1, deferred:2`, and exactly 1 Twilio send happens. With the limit at `0`, everything is deferred.",
+        "head": "Given `lead_whatsapp_daily_limit = 3` and attempts at −1 h (that row later `failed` 63016), −2 h (`sent`) and −25 h, when 3 sendable leads are sent, then `usedLast24h = 2`, 202 reports `queued:1, deferred:2`, and exactly 1 Twilio send happens. With the limit at `0`, everything is deferred."
+      },
+      {
+        "id": "AC-13",
+        "text": "Given campaign X has a run with `queued > 0` in progress, when an Admin sends or retries X or any other campaign, then 409 `A WhatsApp send is already running`; two simultaneous POSTs yield exactly one 202 and one 409. GET on another campaign during the run returns `running:false, activeCampaignId:X`.",
+        "head": "Given campaign X has a run with `queued > 0` in progress, when an Admin sends or retries X or any other campaign, then 409 `A WhatsApp send is already running`; two simultaneous POSTs yield exactly one 202 and one 409. GET on another campaign during the run returns `running:false, activeCampaignId:X`."
+      },
+      {
+        "id": "AC-14",
+        "text": "Given a row left `sending` and another left `queued` (simulated crash), when the next run starts, then the `sending` row becomes `failed` / `UNKNOWN_OUTCOME` and is never resent, even by pressing Send again; the `queued` row becomes `deferred` / `Interrupted before send` and Retry can send it. Given an old `accepted` row with a SID (accepted 2 hours ago) and a Retry with nothing to retry, then a job still starts, Twilio receives a status GET for that SID, and the row resolves to the polled status (e.g. `undelivered` → `failed`), not to `sent` by timeout.",
+        "head": "Given a row left `sending` and another left `queued` (simulated crash), when the next run starts, then the `sending` row becomes `failed` / `UNKNOWN_OUTCOME` and is never resent, even by pressing Send again; the `queued` row becomes `deferred` / `Interrupted before send` and Retry can send it. Given an old `accepted` row with a SID (accepted 2 hours ago) and a Retry with nothing to retry, then a job still starts, Twilio receives a status GET for that SID, and the row resolves to the polled status (e.g. `undelivered` → `failed`), not to `sent` by timeout."
+      },
+      {
+        "id": "AC-15",
+        "text": "Given campaign X has `failed` (21211), `failed` (`TIMEOUT`) and `deferred` rows, when an Admin retries, then only the 21211 and deferred rows are re-queued, with their stored SID and variables, under all enqueue rules; `sent`, `skipped` and unknown-outcome rows are untouched.",
+        "head": "Given campaign X has `failed` (21211), `failed` (`TIMEOUT`) and `deferred` rows, when an Admin retries, then only the 21211 and deferred rows are re-queued, with their stored SID and variables, under all enqueue rules; `sent`, `skipped` and unknown-outcome rows are untouched."
+      },
+      {
+        "id": "AC-16",
+        "text": "Given a campaign is deleted, or one of its leads is deleted, mid-run, then the affected unsent rows become `skipped` (`Campaign deleted` / `Lead deleted`) and nothing is sent for them. An `accepted` row confirmed after the deletion is still committed as `sent`.",
+        "head": "Given a campaign is deleted, or one of its leads is deleted, mid-run, then the affected unsent rows become `skipped` (`Campaign deleted` / `Lead deleted`) and nothing is sent for them. An `accepted` row confirmed after the deletion is still committed as `sent`."
+      },
+      {
+        "id": "AC-17",
+        "text": "Given a campaign with sends, when any user GETs `twilio-messages`, then `counts` match the rows, `running` and `activeCampaignId` reflect the slot, `limit` and `usedLast24h` are reported, and a deleted lead's row shows `leadName: null`.",
+        "head": "Given a campaign with sends, when any user GETs `twilio-messages`, then `counts` match the rows, `running` and `activeCampaignId` reflect the slot, `limit` and `usedLast24h` are reported, and a deleted lead's row shows `leadName: null`."
+      },
+      {
+        "id": "AC-18",
+        "text": "Given the WhatsApp tab as an Admin, when they choose \"Send via Twilio\" on a campaign, then: - only templates with a SID are listed; - one input appears per `{{n}}` (n ≥ 2) in the template text; - a preview labelled \"Preview (your saved text; Twilio sends the approved version)\" shows the first sendable lead; - after confirming, a progress panel updates until `running` is false, then lists failed and deferred rows with reasons and a \"Retry\" button.",
+        "head": "Given the WhatsApp tab as an Admin, when they choose \"Send via Twilio\" on a campaign, then:"
+      },
+      {
+        "id": "AC-19",
+        "text": "Given the click-to-chat flow, it behaves exactly as before.",
+        "head": "Given the click-to-chat flow, it behaves exactly as before."
+      },
+      {
+        "id": "AC-2",
+        "text": "Given a Manager or User token, when they POST `twilio-send` or `twilio-retry`, then 403 and nothing is written; an Admin token gets 202.",
+        "head": "Given a Manager or User token, when they POST `twilio-send` or `twilio-retry`, then 403 and nothing is written; an Admin token gets 202."
+      },
+      {
+        "id": "AC-3",
+        "text": "Given any of Account SID, Auth Token or WhatsApp From is empty, when an Admin sends, then 400 `Twilio is not configured` and nothing is written. Given a template without a SID, then 400 `This template has no Twilio Content SID`.",
+        "head": "Given any of Account SID, Auth Token or WhatsApp From is empty, when an Admin sends, then 400 `Twilio is not configured` and nothing is written. Given a template without a SID, then 400 `This template has no Twilio Content SID`."
+      },
+      {
+        "id": "AC-4",
+        "text": "Given a template with content `Hello {{1}}, W240 at {{2}}`, when the request is sent with `variables` of `{\"1\":\"x\"}`, of `{}`, of `{\"2\":\"a\\nb\"}`, of `{\"02\":\"x\"}`, or of `{\"2\":\"ok\",\"3\":\"y\"}`, then each gives the matching 400 from §4.1 and nothing is written.",
+        "head": "Given a template with content `Hello {{1}}, W240 at {{2}}`, when the request is sent with `variables` of `{\"1\":\"x\"}`, of `{}`, of `{\"2\":\"a\\nb\"}`, of `{\"02\":\"x\"}`, or of `{\"2\":\"ok\",\"3\":\"y\"}`, then each gives the matching 400 from §4.1 and nothing is written."
+      },
+      {
+        "id": "AC-5",
+        "text": "Given a campaign with lead A (`9876543210`, name `Unknown`), lead B (phone NULL), lead C (`12345`) and a deleted lead id, when an Admin sends with `{\"2\":\"₹850/kg\"}`, then 202 reports `queued:1, skipped:{noPhone:2, leadMissing:1}`, and Twilio receives `To=whatsapp:+919876543210`, `ContentSid=HX…`, `ContentVariables={\"1\":\"there\",\"2\":\"₹850/kg\"}`.",
+        "head": "Given a campaign with lead A (`9876543210`, name `Unknown`), lead B (phone NULL), lead C (`12345`) and a deleted lead id, when an Admin sends with `{\"2\":\"₹850/kg\"}`, then 202 reports `queued:1, skipped:{noPhone:2, leadMissing:1}`, and Twilio receives `To=whatsapp:+919876543210`, `ContentSid=HX…`, `ContentVariables={\"1\":\"there\",\"2\":\"₹850/kg\"}`."
+      },
+      {
+        "id": "AC-6",
+        "text": "Given phone `+919876543210` has an `accepted` or `sent` row for SID X in campaign P, when campaign Q (a different lead record with the same phone) is sent with SID X, then that lead is `skipped` / `Already sent` and Twilio isn't called. A plain `failed` row (e.g. 21211) does not block. Given two leads **in the same campaign** share a phone, only the lower lead id is queued.",
+        "head": "Given phone `+919876543210` has an `accepted` or `sent` row for SID X in campaign P, when campaign Q (a different lead record with the same phone) is sent with SID X, then that lead is `skipped` / `Already sent` and Twilio isn't called. A plain `failed` row (e.g. 21211) does not block. Given two leads **in the same campaign** share a phone, only the lower lead id is queued."
+      },
+      {
+        "id": "AC-7",
+        "text": "Given Send is pressed again on a finished campaign with a `failed` (21211) row and a `sent` row, then the `failed` row is re-evaluated in place (with old Twilio fields cleared), the `sent` row is untouched, there's still one row per `(campaign, lead, SID)`, and Twilio gets at most one new request per lead.",
+        "head": "Given Send is pressed again on a finished campaign with a `failed` (21211) row and a `sent` row, then the `failed` row is re-evaluated in place (with old Twilio fields cleared), the `sent` row is untouched, there's still one row per `(campaign, lead, SID)`, and Twilio gets at most one new request per lead."
+      },
+      {
+        "id": "AC-8",
+        "text": "Given Twilio accepts the message and the status check returns `delivered`, then the row is `sent`; the lead has `waSent = 1`; a lead at `New` becomes `Contacted` while one at `Interested` stays put; the lead id is added to `sentIds` using `SELECT … FOR UPDATE`.",
+        "head": "Given Twilio accepts the message and the status check returns `delivered`, then the row is `sent`; the lead has `waSent = 1`; a lead at `New` becomes `Contacted` while one at `Interested` stays put; the lead id is added to `sentIds` using `SELECT … FOR UPDATE`."
+      },
+      {
+        "id": "AC-9",
+        "text": "Given Twilio accepts the message but the status check returns `undelivered` with code 63016, then the row is `failed` with `63016`, the lead's `waSent` and status are unchanged, the phone isn't blocked, and Retry re-queues it.",
+        "head": "Given Twilio accepts the message but the status check returns `undelivered` with code 63016, then the row is `failed` with `63016`, the lead's `waSent` and status are unchanged, the phone isn't blocked, and Retry re-queues it."
+      }
+    ],
+    "tests": [
+      "backend/tests/db/leadWhatsApp.db.test.js",
+      "backend/tests/leadWhatsApp.routes.test.js",
+      "backend/tests/leadWhatsApp.service.test.js",
+      "backend/tests/notificationService.template.test.js",
+      "create-tables.js"
+    ],
+    "digest": "d7e6dda2cea04e1a506a8eb6450a3a5343e94d68e12532d46d3802b99ca82c91"
+  },
+  "tests": [],
+  "changed": [],
+  "gates": [
+    {
+      "name": "lifecycle",
+      "verdict": "PASS"
+    },
+    {
+      "name": "placeholders",
+      "verdict": "PASS"
+    },
+    {
+      "name": "section-8",
+      "verdict": "MANUAL"
+    },
+    {
+      "name": "human-approval",
+      "verdict": "MANUAL"
+    }
+  ],
+  "recordDigest": "1af109f8b86ecb5b16f4893f86365d93d4258a0d97dc488fb11de86dfddd1639"
+}
