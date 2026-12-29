@@ -30,9 +30,9 @@ Full house style: **[docs/PATTERNS.md](docs/PATTERNS.md)** — read before writi
 ## Project gotchas (verify before relying)
 - SQL must work on **both** MariaDB (local) and MySQL 8 strict (prod). Never run migration SQL raw against prod; the runner translates `IF NOT EXISTS` DDL (`backend/src/utils/schemaHelpers.js:93`).
 - `backend/create-tables.js` and `backend/migrations/` are separate schema paths — a schema change to a bootstrap table must land in both.
-- Role checks are not enforced (`authorize` unused); demo users with known passwords are seeded on every boot (`backend/src/server.js:141`).
+- Role checks are enforced only on Lead Manager Twilio send/retry (`authorize('Admin')`, `backend/src/routes/business.routes.js:269`); every other route is open to any logged-in user. Demo users with known passwords are seeded on every boot (`backend/src/server.js:141`).
 - JWT expiry env mismatch: code reads `JWT_EXPIRY` (`backend/src/models/User.model.js:61`), `.env.example` says `JWT_EXPIRE`.
-- Two different WhatsApp integrations: Meta Cloud API (CashewFlowX) vs Twilio (automation).
+- Two different WhatsApp integrations: Meta Cloud API (CashewFlowX) vs Twilio (automation reminders **and** Lead Manager template sends, which share one sender number).
 
 ## Knowledge layer — indexing, retrieval, summaries
 

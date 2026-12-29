@@ -34,7 +34,7 @@ Vite dev proxies `/api` → :5000 (`frontend/vite.config.js:8`).
 - **Engine:** MySQL 8 in prod (Aiven, strict mode), MariaDB locally. SQL must run on both.
 - **Access:** raw SQL via one `mysql2` pool, `backend/src/config/database.js:21`; SSL only when `NODE_ENV=production` (`backend/src/config/database.js:28`).
 - **Two schema paths:** `backend/create-tables.js` (`npm run setup-db`, fresh bootstrap of core tables) and
-  `backend/migrations/001…014` via `backend/scripts/migrate.js` (`npm run migrate`, `schema_migrations` table,
+  `backend/migrations/001…015` via `backend/scripts/migrate.js` (`npm run migrate`, `schema_migrations` table,
   refuses non-localhost without `--yes`, portable DDL via `backend/src/utils/schemaHelpers.js:93`).
   A fresh DB needs both; legacy one-off scripts (`run-*-migration.js`, `create-*-tables.js`) predate the runner.
 - No tenancy column; single business. Soft delete via `isDeleted` on master data.
@@ -46,12 +46,12 @@ Vite dev proxies `/api` → :5000 (`frontend/vite.config.js:8`).
 | Client | Target | Purpose |
 |--------|--------|---------|
 | `backend/src/services/cashewFlowXWhatsApp.service.js:22` | Meta Graph API (WhatsApp Cloud) | CashewFlowX notifications |
-| `backend/src/services/notificationService.js:21` | Twilio | Automation reminders (WhatsApp/SMS) |
+| `backend/src/services/notificationService.js:25` | Twilio | Automation reminders (WhatsApp/SMS) and Lead Manager template sends (`:99`, status check `:127`) |
 | `backend/src/services/email.service.js` | SMTP (nodemailer) | Export emails |
 
 ## Cross-cutting
 - **Errors:** central `backend/src/middleware/errorHandler.js`; envelope `{ success, data | message }`.
-- **Auth:** in-app JWT (`backend/src/middleware/auth.js:16`); no role enforcement (`authorize` unused).
+- **Auth:** in-app JWT (`backend/src/middleware/auth.js:16`); roles are enforced only on Lead Manager Twilio send/retry (`authorize('Admin')`, `backend/src/routes/business.routes.js:269`), everything else is open to any logged-in user.
 - **Audit:** `autoAudit('<table>')` route middleware (`backend/src/middleware/auditMiddleware.js`).
 - **Config:** dotenv; see `backend/.env.example`, `frontend/.env.example`.
 
@@ -62,7 +62,7 @@ Vite dev proxies `/api` → :5000 (`frontend/vite.config.js:8`).
 | `users` / JWT `req.user` | business-core (auth) | every module (`createdBy`) | `backend/src/middleware/auth.js:17` |
 | `/api/v1` envelope + axios unwrap | all routers | all frontend services | `frontend/src/services/api.js:40` |
 | `schema_migrations` + migration numbering | all modules | `backend/scripts/migrate.js` | `backend/scripts/migrate.js:88` |
-| Settings rows (Twilio creds, schedules) | settings controller | automation / scheduler | `backend/src/services/notificationService.js:67` |
+| Settings rows (Twilio creds, schedules, `lead_whatsapp_daily_limit`) | settings controller | automation / scheduler / Lead Manager Twilio send | `backend/src/services/notificationService.js:172` |
 
 CashewFlowX is self-contained: its SQL touches only `cashew_flow_x_*` tables.
 

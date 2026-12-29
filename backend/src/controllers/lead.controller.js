@@ -1,5 +1,7 @@
 const Lead = require('../models/Lead.model');
 const { LeadCampaign, LeadTemplate } = require('../models/LeadCampaign.model');
+const AutomationSettings = require('../models/AutomationSettings.model');
+const LeadWhatsApp = require('../services/leadWhatsApp.service');
 
 const { LEAD_STATUSES } = Lead;
 
@@ -14,6 +16,27 @@ const rejectStatus = (res) =>
 // "Converted" leads with no customer behind them.
 const USE_CONVERT = 'Use Convert to Customer to mark a lead Converted';
 const STATUS_LOCKED = 'This lead is already a customer; its status cannot be changed';
+
+const CONTENT_SID_RE = /^HX[0-9a-fA-F]{32}$/;
+const BAD_CONTENT_SID = 'Twilio Content SID must look like HX followed by 32 hex characters';
+
+// Returns { value } (a SID, or null to store/clear NULL; undefined = field not sent) or { error }.
+const readContentSid = (raw) => {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null || raw === '') return { value: null };
+  if (typeof raw !== 'string' || !CONTENT_SID_RE.test(raw)) return { error: BAD_CONTENT_SID };
+  return { value: raw };
+};
+
+const twilioConfig = async () => {
+  const settings = await AutomationSettings.getAll();
+  const cfg = {
+    accountSid: String(settings.twilio_account_sid || '').trim(),
+    authToken: String(settings.twilio_auth_token || '').trim(),
+    from: String(settings.twilio_whatsapp_from || '').trim(),
+  };
+  return cfg.accountSid && cfg.authToken && cfg.from ? cfg : null;
+};
 
 class LeadController {
   async getAll(req, res, next) {
@@ -204,6 +227,58 @@ class LeadCampaignController {
       next(error);
     }
   }
+
+  // Admin only (route). Checks run in the spec's order and the first failure wins; nothing is written on any error.
+  async twilioSend(req, res, next) {
+    try {
+      const campaign = await LeadCampaign.getById(req.params.id);
+      if (!campaign) return res.status(404).json({ success: false, message: 'Campaign not found' });
+      const template = await LeadTemplate.getById(req.body.templateId);
+      if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
+      if (!template.twilioContentSid) {
+        return res.status(400).json({ success: false, message: 'This template has no Twilio Content SID' });
+      }
+      const checked = LeadWhatsApp.validateVariables(template.content, req.body.variables);
+      if (checked.error) return res.status(400).json({ success: false, message: checked.error });
+      const cfg = await twilioConfig();
+      if (!cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
+      // Check and reserve the run slot with no await in between.
+      if (!LeadWhatsApp.reserveSlot(campaign.id)) {
+        return res.status(409).json({ success: false, message: 'A WhatsApp send is already running' });
+      }
+      const summary = await LeadWhatsApp.startSend({
+        campaign, template, variables: checked.variables, cfg, userId: req.user?.id,
+      });
+      res.status(202).json({ success: true, data: summary });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async twilioRetry(req, res, next) {
+    try {
+      const campaign = await LeadCampaign.getById(req.params.id);
+      if (!campaign) return res.status(404).json({ success: false, message: 'Campaign not found' });
+      const cfg = await twilioConfig();
+      if (!cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
+      if (!LeadWhatsApp.reserveSlot(campaign.id)) {
+        return res.status(409).json({ success: false, message: 'A WhatsApp send is already running' });
+      }
+      const summary = await LeadWhatsApp.startRetry({ campaign, cfg, userId: req.user?.id });
+      res.status(202).json({ success: true, data: summary });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async twilioMessages(req, res, next) {
+    try {
+      const progress = await LeadWhatsApp.getProgress(req.params.id);
+      res.json({ success: true, data: progress });
+    } catch (error) {
+      next(error);
+    }
+  }
 }
 
 class LeadTemplateController {
@@ -218,8 +293,28 @@ class LeadTemplateController {
 
   async create(req, res, next) {
     try {
-      const id = await LeadTemplate.create(req.body);
+      const sid = readContentSid(req.body.twilioContentSid);
+      if (sid.error) return res.status(400).json({ success: false, message: sid.error });
+      const id = await LeadTemplate.create({ ...req.body, twilioContentSid: sid.value });
       res.status(201).json({ success: true, message: 'Template created', id });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async update(req, res, next) {
+    try {
+      const { name } = req.body;
+      if (name !== undefined && String(name || '').trim() === '') {
+        return res.status(400).json({ success: false, message: 'Template name is required' });
+      }
+      const sid = readContentSid(req.body.twilioContentSid);
+      if (sid.error) return res.status(400).json({ success: false, message: sid.error });
+      const template = await LeadTemplate.update(req.params.id, {
+        name, content: req.body.content, message: req.body.message, twilioContentSid: sid.value,
+      });
+      if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
+      res.json({ success: true, message: 'Template updated', data: template });
     } catch (error) {
       next(error);
     }

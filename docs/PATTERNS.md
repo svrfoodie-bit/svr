@@ -33,13 +33,13 @@ frontend/src/
 - **Frontend:** PascalCase `.jsx` pages/components (`frontend/src/pages/LeadManager.jsx`); camelCase `<domain>Service.js` (`frontend/src/services/leadService.js`); hooks `useX.js` (`frontend/src/hooks/useDebounce.js:4`).
 - **DB tables:** snake_case plural (`lead_campaigns`, `cashew_flow_x_*`). **Columns: camelCase** (`createdAt`, `isDeleted`, `normalizedPhone`) — `backend/create-tables.js:310`. Don't introduce snake_case columns.
 - **JSON fields:** camelCase, matching the columns.
-- **Controllers:** class, `module.exports = new XController()` — `backend/src/controllers/auth.controller.js:80` (files with several controllers export an object of instances — `backend/src/controllers/lead.controller.js:241`).
+- **Controllers:** class, `module.exports = new XController()` — `backend/src/controllers/auth.controller.js:80` (files with several controllers export an object of instances — `backend/src/controllers/lead.controller.js:336`).
 
 ## How a feature is structured (Supplier = cleanest reference)
 - Mount: `/api/v1` → `business.routes.js` — `backend/src/server.js:120` (CashewFlowX: `backend/src/server.js:117`, exports: `backend/src/server.js:123`)
 - Route: `authenticate, <xValidators>, validate, Controller.method` — `backend/src/routes/business.routes.js:119`; validators declared just above (`backend/src/routes/business.routes.js:112`)
 - Audited writes add `autoAudit('<table>')` — `backend/src/routes/business.routes.js:91`
-- Controller: `try { … res.json({ success, data }) } catch (e) { next(e) }` — `backend/src/controllers/lead.controller.js:56`
+- Controller: `try { … res.json({ success, data }) } catch (e) { next(e) }` — `backend/src/controllers/lead.controller.js:79`
 - Model: static async methods, `promisePool.query(sql, params)` — `backend/src/models/Supplier.model.js:34`
 - Frontend: page → `<domain>Service` object → `apiHelpers.get/post/put/del` → axios `api` — `frontend/src/services/apiHelpers.js:57`
 - Static paths before `/:id` (e.g. `/leads/clear-all`) — order matters in `business.routes.js`.
@@ -58,21 +58,21 @@ frontend/src/
 - `backend/create-tables.js` is the fresh-DB bootstrap (`npm run setup-db`) and is **not** linked to migrations. If you change a table it defines (users, leads, lead_campaigns…), mirror the change there too. Verify by building both tables in a throwaway DB and running the migration on top.
 
 ## API / interface contracts
-- Success `200 { success: true, data }`; create `201 { success: true, message, data }` — `backend/src/controllers/lead.controller.js:56`.
-- Not found `404 { success: false, message: '<X> not found' }` — `backend/src/controllers/lead.controller.js:40`.
+- Success `200 { success: true, data }`; create `201 { success: true, message, data }` — `backend/src/controllers/lead.controller.js:79`.
+- Not found `404 { success: false, message: '<X> not found' }` — `backend/src/controllers/lead.controller.js:63`.
 - Validation `400 { success: false, message, errors: [...] }` from `backend/src/middleware/validate.js`.
 - `backend/src/utils/responseHandler.js:3` has `success/created/…` helpers but most controllers inline `res.status().json()` — either is accepted; match the file you're in.
 - Frontend axios interceptor unwraps `response.data.data` — `frontend/src/services/api.js:40` — and `apiHelpers.unwrapResponse` unwraps again (`frontend/src/services/apiHelpers.js:50`). Don't return a payload whose own top-level key is `data`.
 
 ## Error handling
 - Controllers `next(error)`; central `errorHandler` maps `ValidationError`→400, `ER_DUP_ENTRY`→409, `ER_NO_REFERENCED_ROW_2`→400, else `err.statusCode || 500` — `backend/src/middleware/errorHandler.js:4-54`; mounted `backend/src/server.js:126-127`.
-- Prefer setting `err.statusCode` and calling `next(err)` over inline mapping (leads map `error.status` inline — `backend/src/controllers/lead.controller.js:155`; don't spread that).
+- Prefer setting `err.statusCode` and calling `next(err)` over inline mapping (leads map `error.status` inline — `backend/src/controllers/lead.controller.js:178`; don't spread that).
 - Frontend: interceptor toasts by status and sets `error.__toastHandled` — `frontend/src/services/api.js:70`; 401 logs out. Pages should not toast again for handled errors.
 
 ## Validation, config & secrets
 - express-validator arrays in the route file + `validate` middleware — `backend/src/routes/business.routes.js:112-119`; cross-field custom validator `backend/src/routes/business.routes.js:35`. (Leads validate manually in the controller — `backend/src/controllers/lead.controller.js:6`; prefer the route style for new code.)
 - Env via dotenv; names in `backend/.env.example` and `frontend/.env.example` (`VITE_API_BASE_URL`). Never commit `.env`.
-- Auth: `authenticate` verifies Bearer JWT and sets `req.user = { id, username, role }` — `backend/src/middleware/auth.js:16-17`. `authorize(...roles)` exists (`backend/src/middleware/auth.js:29`) but is **not applied anywhere** — role checks are absent; ask before relying on roles.
+- Auth: `authenticate` verifies Bearer JWT and sets `req.user = { id, username, role }` — `backend/src/middleware/auth.js:16-17`. `authorize(...roles)` (`backend/src/middleware/auth.js:29`) is applied **only** to Lead Manager Twilio send/retry (`authorize('Admin')`, `backend/src/routes/business.routes.js:269`); every other route has no role check, so ask before relying on roles. Roles are `Admin | Manager | User` and live in the 7-day token.
 
 ## Logging & observability
 - winston (`backend/src/config/logger.js`) with morgan piped in (`backend/src/server.js:60`). Use `logger`, not `console.log`, in new backend code (many existing files still use `console.*`).
@@ -86,6 +86,7 @@ frontend/src/
 ## Testing patterns
 - Jest unit tests in `backend/tests/*.test.js`, mocking the DB pool: `jest.mock('../src/config/database', …)` — `backend/tests/cashewFlowX.test.js:7`; mock logger too — `backend/tests/cashewFlowXWhatsApp.test.js:2`.
 - No integration/E2E harness exists (supertest is installed, unused). New user-facing criteria: add supertest tests against the Express app with mocked `promisePool` (inferred — no precedent yet).
+- Opt-in real-DB suites live in `backend/tests/db/` and are skipped unless `RUN_DB_TESTS=1`; they build and drop a throwaway local database (`backend/tests/db/leadWhatsApp.db.test.js`). Manual scripts that call real services live in `backend/tests/manual/` and are not run by Jest.
 - Commands: `cd backend && npm test` (jest --coverage); `cd frontend && npm run lint`; `cd frontend && npm run build` as the frontend smoke check.
 
 ## Don'ts
@@ -93,4 +94,4 @@ frontend/src/
 - No raw execution of `backend/migrations/*.sql` against MySQL 8; no ad-hoc `run-*-migration.js` scripts (legacy) — use a numbered migration.
 - No snake_case columns; no new response envelope shapes.
 - Don't edit the stray root-level `apiHelpers.js` / `customerService.js` / `supplierService.js` — they're dead copies; the real ones live in `frontend/src/services/`.
-- Don't conflate the two WhatsApp integrations (Meta Cloud API for CashewFlowX vs Twilio for automation).
+- Don't conflate the two WhatsApp integrations (Meta Cloud API for CashewFlowX vs Twilio for automation reminders and Lead Manager template sends).

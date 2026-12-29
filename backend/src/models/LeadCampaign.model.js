@@ -41,18 +41,34 @@ class LeadCampaign {
     return rows[0] ? toCampaign(rows[0]) : null;
   }
 
+  // Adds a lead id to sentIds with a row lock, on the caller's connection and transaction.
+  // Click-to-chat and the Twilio confirm both go through here so they can't overwrite each
+  // other's ids. Returns false when the campaign does not exist.
+  static async addSentIdLocked(conn, campaignId, contactId) {
+    const [rows] = await conn.query('SELECT sentIds FROM lead_campaigns WHERE id = ? FOR UPDATE', [campaignId]);
+    if (!rows[0]) return false;
+    const id = Number(contactId);
+    const sentIds = parseIds(rows[0].sentIds);
+    if (Number.isFinite(id) && !sentIds.includes(id)) sentIds.push(id);
+    await conn.query('UPDATE lead_campaigns SET sentIds = ? WHERE id = ?', [JSON.stringify(sentIds), campaignId]);
+    return true;
+  }
+
   // Returns null when the campaign does not exist.
   static async markSent(campaignId, contactId) {
-    const campaign = await LeadCampaign.getById(campaignId);
-    if (!campaign) return null;
-    const id = Number(contactId);
-    const sentIds = campaign.sentIds;
-    if (Number.isFinite(id) && !sentIds.includes(id)) sentIds.push(id);
-    await promisePool.query(
-      'UPDATE lead_campaigns SET sentIds = ? WHERE id = ?',
-      [JSON.stringify(sentIds), campaignId]
-    );
-    return LeadCampaign.getById(campaignId);
+    const conn = await promisePool.getConnection();
+    let found;
+    try {
+      await conn.beginTransaction();
+      found = await LeadCampaign.addSentIdLocked(conn, campaignId, contactId);
+      await conn.commit();
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
+    return found ? LeadCampaign.getById(campaignId) : null;
   }
 
   static async delete(id) {
@@ -63,13 +79,35 @@ class LeadCampaign {
 
 class LeadTemplate {
   static async create(data) {
-    const query = `INSERT INTO lead_templates (name, content, createdBy) VALUES (?, ?, ?)`;
+    const query = `INSERT INTO lead_templates (name, content, twilioContentSid, createdBy) VALUES (?, ?, ?, ?)`;
     const [result] = await promisePool.query(query, [
       data.name,
       data.content || data.message || '',
+      data.twilioContentSid || null,
       data.createdBy || 1
     ]);
     return result.insertId;
+  }
+
+  // Same `message` alias as getAll; null when the template does not exist.
+  static async getById(id) {
+    const [rows] = await promisePool.query('SELECT * FROM lead_templates WHERE id = ?', [id]);
+    return rows[0] ? { ...rows[0], message: rows[0].content || '' } : null;
+  }
+
+  // Whitelisted partial update; `message` is accepted as an alias of `content`.
+  // Returns the updated template, or null when it does not exist.
+  static async update(id, data) {
+    const sets = [];
+    const params = [];
+    if (data.name !== undefined) { sets.push('name = ?'); params.push(data.name); }
+    const content = data.content !== undefined ? data.content : data.message;
+    if (content !== undefined) { sets.push('content = ?'); params.push(content); }
+    if (data.twilioContentSid !== undefined) { sets.push('twilioContentSid = ?'); params.push(data.twilioContentSid || null); }
+    if (sets.length > 0) {
+      await promisePool.query(`UPDATE lead_templates SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    }
+    return LeadTemplate.getById(id);
   }
 
   static async getAll() {
