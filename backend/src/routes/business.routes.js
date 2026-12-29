@@ -265,10 +265,15 @@ router.get('/lead-campaigns', authenticate, LeadCampaignController.getAll);
 router.post('/lead-campaigns', authenticate, LeadCampaignController.create);
 router.put('/lead-campaigns/:id/mark-sent', authenticate, LeadCampaignController.markSent);
 router.delete('/lead-campaigns/:id', authenticate, LeadCampaignController.delete);
+// Twilio WhatsApp sends cost money, so send/retry are Admin-only (first use of authorize).
+router.post('/lead-campaigns/:id/twilio-send', authenticate, authorize('Admin'), LeadCampaignController.twilioSend);
+router.post('/lead-campaigns/:id/twilio-retry', authenticate, authorize('Admin'), LeadCampaignController.twilioRetry);
+router.get('/lead-campaigns/:id/twilio-messages', authenticate, LeadCampaignController.twilioMessages);
 
 // ==================== LEAD TEMPLATE ROUTES ====================
 router.get('/lead-templates', authenticate, LeadTemplateController.getAll);
 router.post('/lead-templates', authenticate, LeadTemplateController.create);
+router.put('/lead-templates/:id', authenticate, LeadTemplateController.update);
 router.delete('/lead-templates/:id', authenticate, LeadTemplateController.delete);
 
 // ==================== LOAN ROUTES ====================

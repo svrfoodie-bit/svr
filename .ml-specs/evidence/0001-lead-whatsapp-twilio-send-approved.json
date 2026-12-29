@@ -1,13 +1,13 @@
 {
   "spec": "specs/0001-lead-whatsapp-twilio-send.md",
   "to": "Approved",
-  "at": "2026-11-17T17:41:22.551Z",
+  "at": "2026-11-17T17:43:54.957Z",
   "baseBranch": "main",
   "baseRev": "c01aa92e48b09c2dd5d3cabe94e4d85b05c32b02",
   "attested": {
     "by": "Satyanarayana <satyanarayana.p@motivitylabs.com>",
-    "at": "2026-11-17T17:41:22.544Z",
-    "text": "Human approved in conversation by choosing 'Approve the spec' after reading the summary; spec went through three adversarial spec-reviewer passes (all blockers fixed, revisions 2-4). Section 8 holds only Phase 2/3 work, a deferred admin action, a separate payment-reminder spec and an automation-settings hardening item - all already out of scope in section 2, none changes this spec's API, data model, error codes or boundaries.",
+    "at": "2026-11-17T17:43:54.948Z",
+    "text": "Revision 5 only restructures section 6 to one row per acceptance criterion with one primary test file each, and moves AC18/AC19 manual Sandbox checks into backend/tests/manual/leadWhatsApp.sandbox-check.js. The human agreed in conversation to this section 6 fix and to re-recording the approval; no acceptance criterion, contract, data model or scope changed.",
     "mode": "human"
   },
   "acceptedDrift": null,
@@ -114,10 +114,15 @@
       "backend/tests/db/leadWhatsApp.db.test.js",
       "backend/tests/leadWhatsApp.routes.test.js",
       "backend/tests/leadWhatsApp.service.test.js",
+      "backend/tests/manual/leadWhatsApp.sandbox-check.js",
       "backend/tests/notificationService.template.test.js",
-      "create-tables.js"
+      "create-tables.js",
+      "db/leadWhatsApp.db.test.js",
+      "leadWhatsApp.routes.test.js",
+      "leadWhatsApp.service.test.js",
+      "notificationService.template.test.js"
     ],
-    "digest": "d7e6dda2cea04e1a506a8eb6450a3a5343e94d68e12532d46d3802b99ca82c91"
+    "digest": "036b8c171c614385776a6fbf32672bdb8faa93b3d69c0116f7115ff2aeb88909"
   },
   "tests": [],
   "changed": [],
@@ -139,5 +144,5 @@
       "verdict": "MANUAL"
     }
   ],
-  "recordDigest": "1af109f8b86ecb5b16f4893f86365d93d4258a0d97dc488fb11de86dfddd1639"
+  "recordDigest": "d90b3d14b7bcee74a2737ed00e82de951210128659b16b219738e298369f1c0a"
 }

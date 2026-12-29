@@ -15,6 +15,8 @@
 ## Revisions
 | # | What changed | Why | Sections |
 |---|--------------|-----|----------|
+| 6 | **A run now also stops on setup errors** (wrong sender, bad or paused template, locked account) and after 5 identical failures in a row; the remaining rows are `deferred`. A 2xx without a readable body or SID is an **unknown outcome** (never resent). Saving an accepted message is retried, and the SID is logged if it can't be saved. Every run of whitespace in `{{1}}` becomes one space. `messages` lists failed and deferred rows first. The page polls every 10 s while any campaign holds the slot. | Code review of the implementation (7 findings: possible double send, one wrong setting using up the daily limit, lost SIDs, stuck buttons, rate-limit lockout, hidden failures). The human approved all 7 fixes and this update on 2026-12-29. | 4.1–4.4, 5 (AC5, AC10, AC11, AC17, AC18), 6 |
+| 5 | §6 rewritten as one row per AC, each naming one primary test file. AC18/AC19 go in `backend/tests/manual/leadWhatsApp.sandbox-check.js`, a manual script (not run by Jest) that drives one real Sandbox send through the API and prints the browser checklist (the gate accepts only code files as tests). No behaviour or contract change. | The work-packet tool couldn't map ranged/"same" rows to files, and manual checks had no file for the `Implemented` gate. The human chose a committed checklist over adding a frontend test runner. | 6 |
 | 4 | Upsert guard fixed (NULL `errorCode`, assignment order), with guard cases added to the DB suite. A job also starts when only old `accepted` rows need checking. Old `accepted` rows are always polled at least once. **Twilio 5xx and non-JSON `HTTP_5xx` responses count as unknown outcomes** (never resent). Retry order and rule clarifications. | Third spec review (1 blocker, 3 needs-work). 5xx classification follows the human's "never resend an unknown outcome" decision. | 4.1, 4.2, 4.3, 5 (AC10, AC14), 6 |
 | 3 | **Unknown outcomes** (crash mid-send, timeout, network error after dispatch) are never resent by Send or Retry, and they block the phone like `accepted`. **Every attempt counts** toward the 24 h limit, via a new `lead_whatsapp_attempts` table that Retry can't overwrite. At run start: stale `queued` → `deferred`, old `accepted` rows are re-checked. Duplicate phones inside one batch are deduped. The lead's own row decides first. Upsert overwrites only `failed`/`deferred`/`skipped` and clears old Twilio fields. Status polling runs alongside sending; every Twilio status is mapped. `running` is per campaign, plus `activeCampaignId`. Race test runs against the real service. Fresh-DB check is `create-tables.js` then `migrate` on both engines. | Second spec review (1 blocker, 7 needs-work) plus 2 human decisions: count every attempt; no manual "release unknown" button | 4.1–4.3, 5 (AC6, 10, 12–14, 17), 6, 6.1, 7 |
 | 2 | `accepted` state plus Twilio status check; dedupe by phone + Content SID; `sending` state; one run at a time; upsert/unique key; exact validation; locked `sentIds`; deleted mid-run; 429; `toNumber` `+91…`; idempotent 015; test seams; docs ripple | First spec review plus 3 human decisions | 2, 3, 4.1–4.5, 5, 6, 7 |
@@ -87,7 +89,7 @@ All routes are under `/api/v1` and use `authenticate`. Errors use `{ success: fa
 `Summary = { queued, skipped: { noPhone, alreadySent, leadMissing }, deferred, running, activeCampaignId, limit, usedLast24h }`.
 `Progress = { running, activeCampaignId, counts: { queued, sending, accepted, sent, failed, skipped, deferred }, limit, usedLast24h, messages: [...] }`.
 - **`running`:** a run for **this** campaign is active (sending or status-checking). **`activeCampaignId`:** the campaign holding the global slot, or `null`.
-- **`messages`:** the campaign's newest 1000 rows, each `{ id, leadId, leadName, toNumber, status, twilioStatus, errorCode, errorMessage, twilioSid, sentAt, createdAt }`.
+- **`messages`:** at most 1000 rows: `failed` first (retryable before unknown-outcome), then `deferred`, then the rest, newest first within each group. Totals come from `counts`. Each is `{ id, leadId, leadName, toNumber, status, twilioStatus, errorCode, errorMessage, twilioSid, sentAt, createdAt }`.
   `toNumber` is `+91XXXXXXXXXX`; `leadName` is `null` if the lead was deleted.
 
 **Template validation (POST/PUT):** `twilioContentSid` must match `^HX[0-9a-fA-F]{32}$`, otherwise
@@ -120,7 +122,7 @@ no run of 5 or more spaces (400 `Value for {{n}} is invalid`).
    **excluded from the INSERT values**, so they never depend on the upsert guard.
 3. **Phone:** `normalizedPhone`, else `normalisePhone(phone)` (`backend/src/models/Lead.model.js:7`). It must match
    `^91[6-9]\d{9}$`, stored as `+` plus that number. Otherwise the row is `skipped` with `No valid phone` (`skipped.noPhone`).
-4. **`{{1}}`:** the lead's name, trimmed, with newlines and tabs collapsed to spaces. Blank or `Unknown` becomes `there`.
+4. **`{{1}}`:** the lead's name, trimmed, with every run of whitespace collapsed to one space. Blank or `Unknown` becomes `there`.
 5. **No repeat (by phone):** the number is "already sent" if **any** row in any campaign with the same `toNumber`
    + `contentSid` is `accepted` or `sent`, or is `failed` with an unknown-outcome code, **or** if an earlier lead
    in this same batch (lowest lead id wins) has the same number. Then the row is written or updated as `skipped`
@@ -144,7 +146,7 @@ no run of 5 or more spaces (400 `Value for {{n}} is invalid`).
      status-checks old rows shows `running: false` for every campaign, with `activeCampaignId` set to the requesting campaign.
 
 **Unknown-outcome codes:** `UNKNOWN_OUTCOME`, `TIMEOUT`, `NETWORK_AFTER_DISPATCH`, and any **HTTP 5xx** from the send call,
-stored as `HTTP_5xx` (`HTTP_500`, `HTTP_502`…) whether or not the body carried a Twilio code. A row with one of these codes is never
+stored as `HTTP_5xx` (`HTTP_500`, `HTTP_502`…) whether or not the body carried a Twilio code. Also any **2xx whose body can't be read** (`HTTP_2xx`) or has no `sid` (`UNKNOWN_OUTCOME`), because Twilio may have sent it. A row with one of these codes is never
 re-evaluated by Send or Retry, and it blocks its phone + SID.
 
 **Retry:** checks 1, 5 and 6 apply (404 / 400 / 409), then run start (a)–(c), then it takes this campaign's `failed` rows
@@ -198,7 +200,7 @@ INSERT IGNORE INTO automation_settings (settingKey, settingValue) VALUES ('lead_
 - `errorMessage` is truncated to 500 characters in code. There are no FKs, because the log must survive hard deletes of leads and campaigns.
 
 **Status lifecycle:** `queued → sending → accepted → sent | failed`. A row can also be `skipped` or `deferred` at enqueue,
-or `deferred` when the run stops on the limit or a 429.
+or `deferred` when the run stops on the limit, a 429, a setup error or repeated failures (§4.3).
 
 | Moment | Write |
 |---|---|
@@ -208,13 +210,13 @@ or `deferred` when the run stops on the limit or a 429.
 | Status `failed`, `undelivered` or `canceled` | `failed` + Twilio `error_code`/`error_message`. No lead changes, and the row is retryable. |
 | Any other status (`queued`, `accepted`, `scheduled`, `sending`) | Keep polling |
 | Twilio rejects synchronously (4xx with a code, or `NETWORK_BEFORE_DISPATCH`) | `failed` + code. Retryable. |
-| `TIMEOUT`, `NETWORK_AFTER_DISPATCH` or any 5xx (`HTTP_5xx`) | `failed` + code. **Unknown outcome:** never resent, blocks the phone. |
+| `TIMEOUT`, `NETWORK_AFTER_DISPATCH`, any 5xx (`HTTP_5xx`), or a 2xx with no readable body or SID | `failed` + code. **Unknown outcome:** never resent, blocks the phone. |
 | Leaves `sending` without a SID (401/429 stop) | `sentAt` stays NULL |
 
 `LeadCampaign.markSent` (click-to-chat) switches to the same locked read-and-write, so the two paths can't overwrite each other's `sentIds`.
 
-**Client state:** WhatsApp tab local state for the send modal and a `progress` object polled from GET every 3 s while
-`running`, stopping when it's false or the tab unmounts. If another campaign holds the slot, the page shows
+**Client state:** WhatsApp tab local state for the send modal and a `progress` object polled from GET every 10 s while
+any campaign holds the slot (`activeCampaignId` is set), stopping when it's free or the tab unmounts. If another campaign holds the slot, the page shows
 "Another campaign is sending" and disables Send. Admin check: `useAuthStore().user?.role === 'Admin'`.
 
 ### 4.3 Events / side-effects
@@ -227,6 +229,12 @@ or `deferred` when the run stops on the limit or a 429.
 3. **Stop conditions:**
    - Twilio **401 / 20003**: this row and the remaining `queued` rows become `failed` with the auth error (retryable once credentials are fixed).
    - **429 / 20429:** this row and the remaining rows become `deferred` with `Twilio rate limit`.
+   - **Setup errors** (every lead would fail the same way): this row becomes `failed` with its code, and the remaining rows
+     become `deferred` with `Stopped after Twilio error <code>`. Codes: `20005`, `63038` (account inactive, daily cap); `21212`, `21603`, `21606`, `21660`,
+     `21910`, `63007` (sender); `21654`, `21655`, `63027`, `63028`, `63040`, `63041`, `63042` (template); `63020`, `63051`, `63112`
+     (WhatsApp account). This also applies when a status check reports the code for a row sent in **this** run.
+   - **5 identical failures in a row** with any other code, unknown outcomes included: same handling. Errors about one recipient
+     (`21211`, `21610`, `21614`, `63003`, `63024`, `63032`, `63033`, `63049`) never count, and a success resets the count.
 
    Status checks continue either way.
 4. **Status check, running concurrently with the send loop:**
@@ -236,6 +244,8 @@ or `deferred` when the run stops on the limit or a 429.
      acceptance, or from the first poll for old rows, it resolves as unconfirmed `sent`.
      An old row is never resolved without at least one poll.
    - A failed status GET is retried at the next interval. Status checks don't count toward the send rate or the limit.
+   - Saving an accepted message (`accepted` + SID) is tried 3 times. If it still fails, the row id and SID are logged, the row stays
+     `sending` (the next run marks it `UNKNOWN_OUTCOME`), and the remaining rows are `deferred`. The send itself is never repeated.
 5. **End:** when the send loop is done and no `accepted` row remains in the run, the slot is released in `finally`.
    The service exports `waitForIdle()` for tests.
 
@@ -244,7 +254,7 @@ The job runs in-process and assumes **one backend instance** (true on Render tod
 ### 4.4 External / cross-service / integration calls
 | Call | Contract assumed | Failure behaviour |
 |---|---|---|
-| `POST https://api.twilio.com/2010-04-01/Accounts/{SID}/Messages.json` (form fields `From`, `To`, `ContentSid`, `ContentVariables`; HTTP Basic auth) | 201 with `sid` and `status`; error bodies carry `code` and `message` | 15 s timeout, never auto-retried. Timeout and post-dispatch network errors count as unknown outcome (§4.1). 401 and 429 stop the send loop. |
+| `POST https://api.twilio.com/2010-04-01/Accounts/{SID}/Messages.json` (form fields `From`, `To`, `ContentSid`, `ContentVariables`; HTTP Basic auth) | 201 with `sid` and `status`; error bodies carry `code` and `message` | 15 s timeout, never auto-retried. Timeout and post-dispatch network errors count as unknown outcome (§4.1). 401, 429, setup errors and 5 identical failures in a row stop the send loop. |
 | `GET …/Messages/{sid}.json` | `status` and `error_code`/`error_message` | Safe to repeat; mapped per §4.2 |
 
 The sender is `twilio_whatsapp_from`, the **same number as payment reminders**. Node 18 or later is required for `fetch`;
@@ -260,26 +270,26 @@ add `"engines": { "node": ">=18" }` to `backend/package.json`.
 - [ ] **AC2** — Given a Manager or User token, when they POST `twilio-send` or `twilio-retry`, then 403 and nothing is written; an Admin token gets 202.
 - [ ] **AC3** — Given any of Account SID, Auth Token or WhatsApp From is empty, when an Admin sends, then 400 `Twilio is not configured` and nothing is written. Given a template without a SID, then 400 `This template has no Twilio Content SID`.
 - [ ] **AC4** — Given a template with content `Hello {{1}}, W240 at {{2}}`, when the request is sent with `variables` of `{"1":"x"}`, of `{}`, of `{"2":"a\nb"}`, of `{"02":"x"}`, or of `{"2":"ok","3":"y"}`, then each gives the matching 400 from §4.1 and nothing is written.
-- [ ] **AC5** — Given a campaign with lead A (`9876543210`, name `Unknown`), lead B (phone NULL), lead C (`12345`) and a deleted lead id, when an Admin sends with `{"2":"₹850/kg"}`, then 202 reports `queued:1, skipped:{noPhone:2, leadMissing:1}`, and Twilio receives `To=whatsapp:+919876543210`, `ContentSid=HX…`, `ContentVariables={"1":"there","2":"₹850/kg"}`.
+- [ ] **AC5** — Given a campaign with lead A (`9876543210`, name `Unknown`), lead B (phone NULL), lead C (`12345`) and a deleted lead id, when an Admin sends with `{"2":"₹850/kg"}`, then 202 reports `queued:1, skipped:{noPhone:2, leadMissing:1}`, and Twilio receives `To=whatsapp:+919876543210`, `ContentSid=HX…`, `ContentVariables={"1":"there","2":"₹850/kg"}`. A name with a long run of spaces is sent with single spaces.
 - [ ] **AC6** — Given phone `+919876543210` has an `accepted` or `sent` row for SID X in campaign P, when campaign Q (a different lead record with the same phone) is sent with SID X, then that lead is `skipped` / `Already sent` and Twilio isn't called. A plain `failed` row (e.g. 21211) does not block. Given two leads **in the same campaign** share a phone, only the lower lead id is queued.
 - [ ] **AC7** — Given Send is pressed again on a finished campaign with a `failed` (21211) row and a `sent` row, then the `failed` row is re-evaluated in place (with old Twilio fields cleared), the `sent` row is untouched, there's still one row per `(campaign, lead, SID)`, and Twilio gets at most one new request per lead.
 - [ ] **AC8** — Given Twilio accepts the message and the status check returns `delivered`, then the row is `sent`; the lead has `waSent = 1`; a lead at `New` becomes `Contacted` while one at `Interested` stays put; the lead id is added to `sentIds` using `SELECT … FOR UPDATE`.
 - [ ] **AC9** — Given Twilio accepts the message but the status check returns `undelivered` with code 63016, then the row is `failed` with `63016`, the lead's `waSent` and status are unchanged, the phone isn't blocked, and Retry re-queues it.
-- [ ] **AC10** — Given Twilio rejects synchronously (400, code 21211), then the row is `failed`, it's retryable, and the run continues. Given the request times out, or Twilio answers 502 with a non-JSON body, then the row is `failed` with `TIMEOUT` or `HTTP_502`, the run continues, and neither Send nor Retry ever resends that phone + SID.
-- [ ] **AC11** — Given Twilio answers 401/20003 on the first of 3 rows, then all 3 rows are `failed` with the auth error and Twilio receives exactly 1 send request. Given 429/20429, the current and remaining rows become `deferred` with `Twilio rate limit`.
+- [ ] **AC10** — Given Twilio rejects synchronously (400, code 21211), then the row is `failed`, it's retryable, and the run continues. Given the request times out, or Twilio answers 502 with a non-JSON body, or 201 with an unreadable body, then the row is `failed` with `TIMEOUT`, `HTTP_502` or `HTTP_201`, the run continues, and neither Send nor Retry ever resends that phone + SID.
+- [ ] **AC11** — Given Twilio answers 401/20003 on the first of 3 rows, then all 3 rows are `failed` with the auth error and Twilio receives exactly 1 send request. Given 429/20429, the current and remaining rows become `deferred` with `Twilio rate limit`. Given a setup error (e.g. 21655 or 63007) on the first row, then that row is `failed`, the rest are `deferred`, and only 1 attempt is used. Given 5 identical failures in a row, the rest are `deferred`; repeated 21211 never stops the run.
 - [ ] **AC12** — Given `lead_whatsapp_daily_limit = 3` and attempts at −1 h (that row later `failed` 63016), −2 h (`sent`) and −25 h, when 3 sendable leads are sent, then `usedLast24h = 2`, 202 reports `queued:1, deferred:2`, and exactly 1 Twilio send happens. With the limit at `0`, everything is deferred.
 - [ ] **AC13** — Given campaign X has a run with `queued > 0` in progress, when an Admin sends or retries X or any other campaign, then 409 `A WhatsApp send is already running`; two simultaneous POSTs yield exactly one 202 and one 409. GET on another campaign during the run returns `running:false, activeCampaignId:X`.
 - [ ] **AC14** — Given a row left `sending` and another left `queued` (simulated crash), when the next run starts, then the `sending` row becomes `failed` / `UNKNOWN_OUTCOME` and is never resent, even by pressing Send again; the `queued` row becomes `deferred` / `Interrupted before send` and Retry can send it. Given an old `accepted` row with a SID (accepted 2 hours ago) and a Retry with nothing to retry, then a job still starts, Twilio receives a status GET for that SID, and the row resolves to the polled status (e.g. `undelivered` → `failed`), not to `sent` by timeout.
 - [ ] **AC15** — Given campaign X has `failed` (21211), `failed` (`TIMEOUT`) and `deferred` rows, when an Admin retries, then only the 21211 and deferred rows are re-queued, with their stored SID and variables, under all enqueue rules; `sent`, `skipped` and unknown-outcome rows are untouched.
 - [ ] **AC16** — Given a campaign is deleted, or one of its leads is deleted, mid-run, then the affected unsent rows become `skipped` (`Campaign deleted` / `Lead deleted`) and nothing is sent for them. An `accepted` row confirmed after the deletion is still committed as `sent`.
-- [ ] **AC17** — Given a campaign with sends, when any user GETs `twilio-messages`, then `counts` match the rows, `running` and `activeCampaignId` reflect the slot, `limit` and `usedLast24h` are reported, and a deleted lead's row shows `leadName: null`.
+- [ ] **AC17** — Given a campaign with sends, when any user GETs `twilio-messages`, then `counts` match the rows, `running` and `activeCampaignId` reflect the slot, `limit` and `usedLast24h` are reported, and a deleted lead's row shows `leadName: null`. In a campaign with more than 1000 rows, failed and deferred rows are still returned.
 - [ ] **AC18** — Given the WhatsApp tab as an Admin, when they choose "Send via Twilio" on a campaign, then:
   - only templates with a SID are listed;
   - one input appears per `{{n}}` (n ≥ 2) in the template text;
   - a preview labelled "Preview (your saved text; Twilio sends the approved version)" shows the first sendable lead;
   - after confirming, a progress panel updates until `running` is false, then lists failed and deferred rows with reasons and a "Retry" button.
 
-  A Manager or User doesn't see the Send or Retry buttons, and while another campaign is sending, Send is disabled with a note.
+  A Manager or User doesn't see the Send or Retry buttons, and while another campaign is sending, Send is disabled with a note and becomes available again within about 10 s of that run ending, without reopening the campaign.
 - [ ] **AC19** — Given the click-to-chat flow, it behaves exactly as before.
 
 ## 6. Test plan
@@ -295,16 +305,25 @@ add `"engines": { "node": ">=18" }` to `backend/package.json`.
 
 | AC | Type | Test |
 |----|------|------|
-| AC1–AC4 | functional (supertest) | `backend/tests/leadWhatsApp.routes.test.js` |
-| AC13 | functional (real service) | same › concurrent POSTs with `queued > 0`; fetch held open on a deferred promise; GET on another campaign |
-| AC17 | functional + db | routes › progress shape; `backend/tests/db/leadWhatsApp.db.test.js` › counts, `leadName` null |
-| AC5 | unit | `backend/tests/leadWhatsApp.service.test.js` › enqueue; `backend/tests/notificationService.template.test.js` › form body and error codes |
-| AC6, AC7 | unit + db | service › phone/batch dedupe, own-row-first, upsert. db suite › upsert guard: a `deferred` row and a `skipped` row with NULL `errorCode` are re-queued; a `sent` row and a `TIMEOUT` row are left byte-identical; cross-campaign query |
-| AC8 | unit + db | service › confirm transaction; db suite › concurrent `markSent` keeps both ids |
-| AC9–AC11 | unit | service › async failure, sync/timeout, 401 and 429 stops |
-| AC12 | unit + db | service › limit maths; db suite › attempts window (−1 h, −2 h, −25 h) |
-| AC14–AC16 | unit | service › run-start sweep, retry selection, deleted mid-run |
-| AC18, AC19 | manual (Sandbox) | checklist in the PR: Admin vs User login; template with/without SID; inputs; preview; progress; failed + retry; "another campaign sending"; click-to-chat unchanged |
+| AC1 | functional (supertest) | `backend/tests/leadWhatsApp.routes.test.js` — template SID create/edit/clear, 404 |
+| AC2 | functional (supertest) | `backend/tests/leadWhatsApp.routes.test.js` — send/retry 403 for Manager and User, 202 for Admin |
+| AC3 | functional (supertest) | `backend/tests/leadWhatsApp.routes.test.js` — Twilio not configured, template without SID |
+| AC4 | functional (supertest) | `backend/tests/leadWhatsApp.routes.test.js` — each invalid variables case gives its 400 |
+| AC5 | unit | `backend/tests/leadWhatsApp.service.test.js` — enqueue phones, names, missing lead; Twilio form body and codes also in notificationService.template.test.js |
+| AC6 | unit + db | `backend/tests/leadWhatsApp.service.test.js` — phone dedupe across campaigns and within a batch; cross-campaign query also in db/leadWhatsApp.db.test.js |
+| AC7 | db + unit | `backend/tests/db/leadWhatsApp.db.test.js` — upsert guard: deferred and skipped rows with NULL errorCode re-queued; sent and TIMEOUT rows byte-identical; service-level re-evaluation in leadWhatsApp.service.test.js |
+| AC8 | unit + db | `backend/tests/leadWhatsApp.service.test.js` — confirm transaction, New to Contacted only, FOR UPDATE on sentIds; concurrent markSent keeps both ids in db/leadWhatsApp.db.test.js |
+| AC9 | unit | `backend/tests/leadWhatsApp.service.test.js` — async undelivered 63016 becomes failed and retryable |
+| AC10 | unit | `backend/tests/notificationService.template.test.js` — sync 21211, TIMEOUT, HTTP_502 codes; run behaviour (continue, never resend) in leadWhatsApp.service.test.js |
+| AC11 | unit | `backend/tests/leadWhatsApp.service.test.js` — 401/20003 stops after 1 request; 429 defers the rest; setup errors and 5 identical failures stop the run; 21211 doesn't |
+| AC12 | db + unit | `backend/tests/db/leadWhatsApp.db.test.js` — attempts window with -1 h, -2 h, -25 h rows; limit maths and limit 0 in leadWhatsApp.service.test.js |
+| AC13 | functional (real service) | `backend/tests/leadWhatsApp.routes.test.js` — concurrent POSTs with queued > 0, fetch held open on a deferred promise; GET on another campaign |
+| AC14 | unit | `backend/tests/leadWhatsApp.service.test.js` — run-start sweep of sending/queued rows; old accepted row gets a status GET |
+| AC15 | unit | `backend/tests/leadWhatsApp.service.test.js` — retry selects 21211 and deferred rows only |
+| AC16 | unit | `backend/tests/leadWhatsApp.service.test.js` — campaign or lead deleted mid-run |
+| AC17 | db + functional | `backend/tests/db/leadWhatsApp.db.test.js` — counts and leadName null; response shape in leadWhatsApp.routes.test.js |
+| AC18 | manual (Sandbox) | `backend/tests/manual/leadWhatsApp.sandbox-check.js` — Admin vs User; template with/without SID; inputs; preview label; progress; failed + retry; another campaign sending |
+| AC19 | manual (Sandbox) | `backend/tests/manual/leadWhatsApp.sandbox-check.js` — click-to-chat unchanged |
 
 ### 6.1 Final acceptance (gate before `Verified`)
 - `cd backend && npm test`, and `RUN_DB_TESTS=1 npm test` against local MariaDB, all green · `cd frontend && npm run lint && npm run build`.

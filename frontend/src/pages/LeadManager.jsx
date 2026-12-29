@@ -19,6 +19,7 @@ import {
 } from '../services/leadService';
 import useDebounce from '../hooks/useDebounce';
 import { useCompanyStore } from '../context/companyStore';
+import { useAuthStore } from '../context/authStore';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const PLATFORMS = ['Google Forms', 'Facebook', 'Instagram', 'WhatsApp', 'Manual', 'Other'];
@@ -992,10 +993,278 @@ const ContactsTab = ({ contacts, meta, loading, onReload, onSendSelected, select
 // TAB 3 — WHATSAPP
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ── Twilio send (Admin sends; everyone can see progress) ──────────────────────
+const TWILIO_SID_RE = /^HX[0-9a-fA-F]{32}$/;
+const BAD_TWILIO_SID = 'Twilio Content SID must look like HX followed by 32 hex characters';
+
+// {{2}}, {{3}}… in a template's text ({{1}} is always the lead's name).
+const extraPlaceholders = (text) => [...new Set(
+  [...String(text || '').matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1]))
+)].filter((n) => n >= 2).sort((a, b) => a - b);
+
+const hasSendablePhone = (c) => /^91[6-9]\d{9}$/.test(c.normalizedPhone || normalisePhone(c.phone || ''));
+
+const greetingName = (name) => {
+  const cleaned = String(name || '').replace(/\s+/g, ' ').trim();
+  return !cleaned || cleaned === 'Unknown' ? 'there' : cleaned;
+};
+
+const renderTwilioPreview = (text, name, values) =>
+  String(text || '').replace(/\{\{\s*(\d+)\s*\}\}/g, (match, digits) => {
+    const n = Number(digits);
+    if (n === 1) return greetingName(name);
+    return values[n] ? values[n] : match;
+  });
+
+const twilioValueError = (value) => {
+  const v = String(value ?? '');
+  if (v.trim() === '') return 'Required';
+  if (v.length > 200) return 'At most 200 characters';
+  if (/[\r\n\t]/.test(v)) return 'No new lines or tabs';
+  if (/ {5,}/.test(v)) return 'No run of 5 or more spaces';
+  return null;
+};
+
+// Outcome unknown: the message may have been delivered, so the server never resends it.
+const isUnknownOutcome = (code) =>
+  ['UNKNOWN_OUTCOME', 'TIMEOUT', 'NETWORK_AFTER_DISPATCH'].includes(code) || /^HTTP_[25]\d\d$/.test(code || '');
+
+const TWILIO_STATUS_STYLE = {
+  queued: 'bg-gray-100 text-gray-600', sending: 'bg-blue-100 text-blue-700', accepted: 'bg-blue-100 text-blue-700',
+  sent: 'bg-green-100 text-green-700', failed: 'bg-red-100 text-red-700',
+  skipped: 'bg-gray-100 text-gray-600', deferred: 'bg-yellow-100 text-yellow-700',
+};
+
+const TwilioSendPanel = ({ campaign, members, onChanged }) => {
+  const isAdmin = useAuthStore((state) => state.user?.role) === 'Admin';
+  const [progress, setProgress]     = useState(null);
+  const [showModal, setShowModal]   = useState(false);
+  const [templates, setTemplates]   = useState([]);
+  const [templateId, setTemplateId] = useState('');
+  const [values, setValues]         = useState({});
+  const [busy, setBusy]             = useState(false);
+  const wasBusy = useRef(false);
+  const onChangedRef = useRef(onChanged);
+
+  useEffect(() => { onChangedRef.current = onChanged; }, [onChanged]);
+
+  // Errors are toasted by the api interceptor.
+  const refresh = useCallback(async () => {
+    try { setProgress(await leadService.getTwilioMessages(campaign.id)); } catch { /* toasted */ }
+  }, [campaign.id]);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  // Poll while ANY campaign holds the send slot, so Send and Retry unlock when it is free again.
+  // Every 10 s, not faster: the API allows 500 requests per 15 min for the whole office's IP address.
+  const running = !!progress?.running;
+  const slotHeld = progress?.activeCampaignId != null;
+  useEffect(() => {
+    if (!slotHeld) return undefined;
+    const timer = setInterval(refresh, 10000);
+    return () => clearInterval(timer);
+  }, [slotHeld, refresh]);
+
+  // When the slot is released, reload the campaign and leads (sent ids, Contacted status).
+  useEffect(() => {
+    if (wasBusy.current && !slotHeld) onChangedRef.current?.();
+    wasBusy.current = slotHeld;
+  }, [slotHeld]);
+
+  const openModal = async () => {
+    setShowModal(true);
+    setValues({});
+    refresh();
+    try {
+      const list = await leadService.getTemplates();
+      const usable = list.filter((t) => t.twilioContentSid);
+      setTemplates(usable);
+      setTemplateId((current) => current || (usable[0] ? String(usable[0].id) : ''));
+    } catch { /* toasted */ }
+  };
+
+  const tpl = templates.find((t) => String(t.id) === String(templateId));
+  const tplText = tpl ? (tpl.message ?? tpl.content ?? '') : '';
+  const numbers = extraPlaceholders(tplText);
+  const invalid = numbers.filter((n) => twilioValueError(values[n]));
+  const previewLead = members.find(hasSendablePhone);
+  const sendableCount = members.filter(hasSendablePhone).length;
+
+  const send = async () => {
+    setBusy(true);
+    try {
+      const variables = Object.fromEntries(numbers.map((n) => [String(n), String(values[n]).trim()]));
+      const summary = await leadService.twilioSend(campaign.id, tpl.id, variables);
+      toast.success(`${summary.queued} queued${summary.deferred ? `, ${summary.deferred} deferred (daily limit)` : ''}`);
+      setShowModal(false);
+      await refresh();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+
+  const retry = async () => {
+    setBusy(true);
+    try {
+      const summary = await leadService.twilioRetry(campaign.id);
+      toast.success(`${summary.queued} queued for retry`);
+      await refresh();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+
+  const counts = progress?.counts;
+  const messages = progress?.messages || [];
+  const problems = messages.filter((m) => m.status === 'failed' || m.status === 'deferred');
+  // The server returns at most 1000 rows (problems first), so totals come from `counts`.
+  const problemCount = (counts?.failed || 0) + (counts?.deferred || 0);
+  const retryable = (counts?.deferred || 0) > 0 || problems.some((m) => !isUnknownOutcome(m.errorCode));
+  const otherSending = slotHeld && progress.activeCampaignId !== campaign.id;
+
+  if (!isAdmin && messages.length === 0) return null;
+
+  return (
+    <div className="bg-white rounded-2xl border border-gray-100 shadow-soft p-4 space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h4 className="font-semibold text-gray-800 text-sm">Send via Twilio</h4>
+          <p className="text-xs text-gray-400">Sends your approved WhatsApp template automatically, about one message per second.</p>
+        </div>
+        {isAdmin && (
+          <button onClick={openModal} disabled={slotHeld || busy}
+            className="flex items-center gap-1.5 px-3 py-2 bg-green-500 hover:bg-green-600 disabled:opacity-40 text-white rounded-xl text-sm font-semibold shrink-0 transition-colors">
+            <Send className="w-4 h-4" /> Send via Twilio
+          </button>
+        )}
+      </div>
+
+      {otherSending && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">Another campaign is sending</p>
+      )}
+
+      {counts && messages.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {Object.entries(counts).filter(([, n]) => n > 0).map(([status, n]) => (
+              <span key={status} className={`px-2 py-0.5 rounded-full font-semibold ${TWILIO_STATUS_STYLE[status]}`}>{status} {n}</span>
+            ))}
+            <span className="text-gray-400 ml-auto">{progress.usedLast24h} of {progress.limit} sends used in the last 24 h</span>
+          </div>
+          {running && <p className="text-xs text-blue-600 font-medium">Sending… this page updates about every 10 seconds.</p>}
+          {slotHeld && !running && !otherSending && (
+            <p className="text-xs text-blue-600 font-medium">Checking the delivery of earlier messages…</p>
+          )}
+        </div>
+      )}
+
+      {problems.length > 0 && (
+        <div className="border border-gray-100 rounded-xl overflow-hidden">
+          <div className="px-3 py-2 bg-gray-50 flex items-center justify-between">
+            <span className="text-xs font-semibold text-gray-600">Failed and deferred ({problemCount})</span>
+            {isAdmin && !running && (
+              <button onClick={retry} disabled={slotHeld || busy || !retryable}
+                className="flex items-center gap-1 px-2.5 py-1 bg-white border border-gray-200 hover:bg-gray-50 disabled:opacity-40 rounded-lg text-xs font-semibold text-gray-700">
+                <RefreshCw className="w-3 h-3" /> Retry
+              </button>
+            )}
+          </div>
+          <div className="divide-y divide-gray-50 max-h-64 overflow-y-auto">
+            {problems.map((m) => (
+              <div key={m.id} className="px-3 py-2 text-xs flex items-start gap-2">
+                <span className={`px-2 py-0.5 rounded-full font-semibold shrink-0 ${TWILIO_STATUS_STYLE[m.status]}`}>{m.status}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-gray-700 truncate">{m.leadName || 'Deleted lead'} <span className="font-mono text-gray-400">{m.toNumber}</span></p>
+                  <p className="text-gray-500">
+                    {m.errorMessage || m.errorCode || 'No reason recorded'}
+                    {m.errorCode ? ` (${m.errorCode})` : ''}
+                    {isUnknownOutcome(m.errorCode) ? ' — outcome unknown, check the Twilio console; it will not be resent' : ''}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/40" onClick={() => !busy && setShowModal(false)} />
+          <div className="relative bg-white rounded-2xl shadow-2xl p-6 w-full max-w-lg z-10 max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900">{`Send "${campaign.name}" via Twilio`}</h3>
+                <p className="text-xs text-gray-500 mt-0.5">{sendableCount} of {members.length} contacts have a valid phone number.</p>
+              </div>
+              <button onClick={() => setShowModal(false)} className="p-1 text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
+            </div>
+
+            {templates.length === 0 ? (
+              <p className="text-sm text-gray-500 bg-gray-50 rounded-xl p-3">
+                No template has a Twilio Content SID yet. Add one to a saved template first.
+              </p>
+            ) : (
+              <>
+                <div>
+                  <label className="text-xs font-semibold text-gray-600">Template</label>
+                  <select value={templateId} onChange={(e) => { setTemplateId(e.target.value); setValues({}); }}
+                    className="mt-1 w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50">
+                    {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </div>
+
+                <p className="text-xs text-gray-500">{"{{1}} is always the lead's name."}</p>
+                {numbers.map((n) => (
+                  <div key={n}>
+                    <label className="text-xs font-semibold text-gray-600">{`Value for {{${n}}}`}</label>
+                    <input value={values[n] || ''} maxLength={200}
+                      onChange={(e) => setValues((prev) => ({ ...prev, [n]: e.target.value }))}
+                      className="mt-1 w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:outline-none focus:ring-2 focus:ring-green-500/30" />
+                    {values[n] !== undefined && twilioValueError(values[n]) && (
+                      <p className="text-xs text-red-500 mt-0.5">{twilioValueError(values[n])}</p>
+                    )}
+                  </div>
+                ))}
+
+                <div>
+                  <p className="text-xs font-semibold text-gray-500 mb-1">Preview (your saved text; Twilio sends the approved version)</p>
+                  <div className="bg-[#e5ddd5] rounded-xl p-3">
+                    <div className="bg-white rounded-xl rounded-tl-none p-3 shadow-sm">
+                      {previewLead
+                        ? <p className="text-sm text-gray-800 whitespace-pre-wrap">{renderTwilioPreview(tplText, previewLead.name, values)}</p>
+                        : <p className="text-sm text-gray-400">No contact in this group has a valid phone number.</p>}
+                    </div>
+                  </div>
+                  {previewLead && <p className="text-xs text-gray-400 mt-1">Shown for {previewLead.name}, the first contact that will be sent.</p>}
+                </div>
+
+                <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
+                  Each message is billed by Twilio. A number that already received this template is skipped.
+                </p>
+              </>
+            )}
+
+            <div className="flex gap-3">
+              <button onClick={send} disabled={!tpl || invalid.length > 0 || busy || !previewLead}
+                className="flex-1 py-2.5 bg-green-500 hover:bg-green-600 disabled:opacity-40 text-white rounded-xl font-semibold transition-colors">
+                {busy ? 'Starting…' : 'Confirm and send'}
+              </button>
+              <button onClick={() => setShowModal(false)} disabled={busy}
+                className="flex-1 py-2.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-xl font-semibold transition-colors">Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ── Campaign Detail View ──────────────────────────────────────────────────────
 const CampaignDetail = ({ campaign, contacts, onBack, onDeleted, onChanged }) => {
   const [sentIds, setSentIds] = useState(new Set((campaign.sentIds || []).map(String)));
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  // Twilio sends are confirmed on the server; merge ids it reports into what is shown. Only adds, so a
+  // click-to-chat send that is still being saved is never un-shown.
+  useEffect(() => {
+    setSentIds((prev) => new Set([...prev, ...(campaign.sentIds || []).map(String)]));
+  }, [campaign.sentIds]);
 
   const members  = useMemo(() => contacts.filter((c) => (campaign.contactIds || []).map(String).includes(String(c.id))), [contacts, campaign]);
   const pending  = members.filter((c) => !sentIds.has(String(c.id)));
@@ -1079,6 +1348,8 @@ const CampaignDetail = ({ campaign, contacts, onBack, onDeleted, onChanged }) =>
         )}
       </div>
 
+      <TwilioSendPanel campaign={campaign} members={members} onChanged={onChanged} />
+
       {/* Message preview */}
       <div className="bg-white rounded-2xl border border-gray-100 shadow-soft p-4">
         <p className="text-xs font-semibold text-gray-500 mb-2 uppercase tracking-wide">Message</p>
@@ -1154,6 +1425,8 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
   const [templates, setTemplates]       = useState([]);
   const [tplName, setTplName]           = useState('');
   const [showSaveTpl, setShowSaveTpl]   = useState(false);
+  const [tplSid, setTplSid]             = useState('');
+  const [editingTpl, setEditingTpl]     = useState(null);
   const [campaigns, setCampaigns]       = useState([]);
   const [activeCampaign, setActiveCampaign] = useState(null);
   const [groupName, setGroupName]       = useState('');
@@ -1191,12 +1464,27 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
 
   const saveTemplate = async () => {
     if (!tplName.trim()) { toast.error('Enter a template name'); return; }
+    const sid = tplSid.trim();
+    if (sid && !TWILIO_SID_RE.test(sid)) { toast.error(BAD_TWILIO_SID); return; }
     try {
-      await leadService.saveTemplate(tplName.trim(), template);
+      await leadService.saveTemplate(tplName.trim(), template, sid);
       setTemplates(await leadService.getTemplates());
     } catch { return; }
-    setTplName(''); setShowSaveTpl(false);
+    setTplName(''); setTplSid(''); setShowSaveTpl(false);
     toast.success('Template saved');
+  };
+
+  const saveTemplateEdit = async () => {
+    const { id, name, content, twilioContentSid } = editingTpl;
+    if (!name.trim()) { toast.error('Enter a template name'); return; }
+    const sid = twilioContentSid.trim();
+    if (sid && !TWILIO_SID_RE.test(sid)) { toast.error(BAD_TWILIO_SID); return; }
+    try {
+      await leadService.updateTemplate(id, { name: name.trim(), content, twilioContentSid: sid });
+      setTemplates(await leadService.getTemplates());
+    } catch { return; }
+    setEditingTpl(null);
+    toast.success('Template updated');
   };
 
   const deleteTemplate = async (id) => {
@@ -1275,11 +1563,15 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
             {template.length} / 1024 chars
           </p>
           {showSaveTpl && (
-            <div className="flex gap-2">
-              <input value={tplName} onChange={(e) => setTplName(e.target.value)} placeholder="Template name…"
-                className="flex-1 px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:outline-none focus:ring-2 focus:ring-primary-500/30" />
-              <button onClick={saveTemplate}
-                className="px-3 py-2 bg-primary-600 text-white rounded-xl text-sm font-semibold hover:bg-primary-700">Save</button>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input value={tplName} onChange={(e) => setTplName(e.target.value)} placeholder="Template name…"
+                  className="flex-1 px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:outline-none focus:ring-2 focus:ring-primary-500/30" />
+                <button onClick={saveTemplate}
+                  className="px-3 py-2 bg-primary-600 text-white rounded-xl text-sm font-semibold hover:bg-primary-700">Save</button>
+              </div>
+              <input value={tplSid} onChange={(e) => setTplSid(e.target.value)} placeholder="Twilio Content SID (optional), e.g. HX…"
+                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50 font-mono focus:outline-none focus:ring-2 focus:ring-primary-500/30" />
             </div>
           )}
         </div>
@@ -1289,17 +1581,42 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
           {templates.length === 0
             ? <p className="text-xs text-gray-400 py-4 text-center">No saved templates yet</p>
             : <div className="space-y-2">
-                {templates.map((t) => (
+                {templates.map((t) => (editingTpl?.id === t.id ? (
+                  <div key={t.id} className="p-2.5 bg-gray-50 rounded-xl space-y-2">
+                    <input value={editingTpl.name} onChange={(e) => setEditingTpl((c) => ({ ...c, name: e.target.value }))}
+                      className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white" />
+                    <textarea value={editingTpl.content} onChange={(e) => setEditingTpl((c) => ({ ...c, content: e.target.value }))} rows={3}
+                      className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white resize-none" />
+                    <input value={editingTpl.twilioContentSid} onChange={(e) => setEditingTpl((c) => ({ ...c, twilioContentSid: e.target.value }))}
+                      placeholder="Twilio Content SID (leave empty to clear)"
+                      className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white font-mono" />
+                    <div className="flex gap-2">
+                      <button onClick={saveTemplateEdit}
+                        className="px-3 py-1.5 bg-primary-600 text-white rounded-lg text-xs font-semibold hover:bg-primary-700">Save</button>
+                      <button onClick={() => setEditingTpl(null)}
+                        className="px-3 py-1.5 border border-gray-200 text-gray-600 rounded-lg text-xs hover:bg-white">Cancel</button>
+                    </div>
+                  </div>
+                ) : (
                   <div key={t.id} className="flex items-center gap-2 p-2.5 bg-gray-50 rounded-xl">
                     <button onClick={() => setTemplate(t.message ?? t.content ?? '')} className="flex-1 text-left">
-                      <p className="text-sm font-medium text-gray-700">{t.name}</p>
+                      <p className="text-sm font-medium text-gray-700">
+                        {t.name}
+                        {t.twilioContentSid && (
+                          <span title={t.twilioContentSid} className="ml-2 px-1.5 py-0.5 bg-green-100 text-green-700 rounded text-[10px] font-semibold align-middle">Twilio</span>
+                        )}
+                      </p>
                       <p className="text-xs text-gray-400 truncate">{t.message ?? t.content ?? ''}</p>
+                    </button>
+                    <button onClick={() => setEditingTpl({ id: t.id, name: t.name || '', content: t.message ?? t.content ?? '', twilioContentSid: t.twilioContentSid || '' })}
+                      className="p-1 text-gray-400 hover:text-primary-600" title="Edit template">
+                      <Edit2 className="w-3.5 h-3.5" />
                     </button>
                     <button onClick={() => deleteTemplate(t.id)} className="p-1 text-gray-400 hover:text-red-500">
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                ))}
+                )))}
               </div>
           }
         </div>
