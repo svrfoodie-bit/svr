@@ -63,6 +63,8 @@ export const leadService = {
     post('/lead-templates', { name, content: message, ...(twilioContentSid ? { twilioContentSid } : {}) }),
   // data: { name?, content?, twilioContentSid? } ('' clears the Content SID)
   updateTemplate: (id, data) => put(`/lead-templates/${id}`, data),
+  // Loads templates and their approval status from Twilio (Admin-only) -> { total, added, updated, removed, skipped }
+  syncTemplates: () => post('/lead-templates/twilio-sync', {}),
   deleteTemplate: (id) => del(`/lead-templates/${id}`),
 
   // ── Campaigns ─────────────────────────────────────────────────────────────
@@ -72,9 +74,11 @@ export const leadService = {
   markCampaignSent: (campaignId, contactId) => put(`/lead-campaigns/${campaignId}/mark-sent`, { contactId }),
 
   // ── Twilio WhatsApp sends (send/retry are Admin-only on the server) ───────
-  twilioSend: (campaignId, templateId, variables) =>
-    post(`/lead-campaigns/${campaignId}/twilio-send`, { templateId, variables }),
-  twilioRetry: (campaignId) => post(`/lead-campaigns/${campaignId}/twilio-retry`, {}),
+  // mode: 'test' or 'live', as shown on the page. The server refuses if the saved mode is different.
+  twilioSend: (campaignId, templateId, variables, mode) =>
+    post(`/lead-campaigns/${campaignId}/twilio-send`, { templateId, variables, mode }),
+  twilioRetry: (campaignId, mode) => post(`/lead-campaigns/${campaignId}/twilio-retry`, { mode }),
+  clearTwilioTestData: () => del('/lead-campaigns/twilio-test-data'),
   getTwilioMessages: (campaignId) => get(`/lead-campaigns/${campaignId}/twilio-messages`),
 
   // ── Meta (derived from DB data) ───────────────────────────────────────────

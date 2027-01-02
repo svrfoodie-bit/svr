@@ -2,6 +2,8 @@ const Lead = require('../models/Lead.model');
 const { LeadCampaign, LeadTemplate } = require('../models/LeadCampaign.model');
 const AutomationSettings = require('../models/AutomationSettings.model');
 const LeadWhatsApp = require('../services/leadWhatsApp.service');
+const { syncTemplates } = require('../services/leadTemplateSync.service');
+const logger = require('../config/logger');
 
 const { LEAD_STATUSES } = Lead;
 
@@ -28,14 +30,19 @@ const readContentSid = (raw) => {
   return { value: raw };
 };
 
-const twilioConfig = async () => {
+const NOT_APPROVED = 'WhatsApp has not approved this template yet. Click "Sync templates" to check again.';
+const MODE_CHANGED = 'The WhatsApp mode has changed. Reload the page and try again.';
+
+// { mode, cfg }: cfg is null when Twilio is not fully set up. Test mode doesn't need it.
+const whatsAppSetup = async () => {
   const settings = await AutomationSettings.getAll();
+  const mode = LeadWhatsApp.toMode(settings.lead_whatsapp_mode);
   const cfg = {
     accountSid: String(settings.twilio_account_sid || '').trim(),
     authToken: String(settings.twilio_auth_token || '').trim(),
     from: String(settings.twilio_whatsapp_from || '').trim(),
   };
-  return cfg.accountSid && cfg.authToken && cfg.from ? cfg : null;
+  return { mode, cfg: cfg.accountSid && cfg.authToken && cfg.from ? cfg : null };
 };
 
 class LeadController {
@@ -235,19 +242,26 @@ class LeadCampaignController {
       if (!campaign) return res.status(404).json({ success: false, message: 'Campaign not found' });
       const template = await LeadTemplate.getById(req.body.templateId);
       if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
-      if (!template.twilioContentSid) {
+      const { mode, cfg } = await whatsAppSetup();
+      // The page says which mode it showed, so "Send test" can never turn into a real send.
+      if (req.body.mode !== undefined && req.body.mode !== mode) {
+        return res.status(409).json({ success: false, message: MODE_CHANGED });
+      }
+      if (mode === 'live' && !template.twilioContentSid) {
         return res.status(400).json({ success: false, message: 'This template has no Twilio Content SID' });
+      }
+      if (mode === 'live' && template.twilioStatus !== 'approved') {
+        return res.status(400).json({ success: false, message: NOT_APPROVED });
       }
       const checked = LeadWhatsApp.validateVariables(template.content, req.body.variables);
       if (checked.error) return res.status(400).json({ success: false, message: checked.error });
-      const cfg = await twilioConfig();
-      if (!cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
+      if (mode === 'live' && !cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
       // Check and reserve the run slot with no await in between.
-      if (!LeadWhatsApp.reserveSlot(campaign.id)) {
+      if (!LeadWhatsApp.reserveSlot(campaign.id, mode)) {
         return res.status(409).json({ success: false, message: 'A WhatsApp send is already running' });
       }
       const summary = await LeadWhatsApp.startSend({
-        campaign, template, variables: checked.variables, cfg, userId: req.user?.id,
+        campaign, template, variables: checked.variables, cfg, mode, userId: req.user?.id,
       });
       res.status(202).json({ success: true, data: summary });
     } catch (error) {
@@ -259,12 +273,15 @@ class LeadCampaignController {
     try {
       const campaign = await LeadCampaign.getById(req.params.id);
       if (!campaign) return res.status(404).json({ success: false, message: 'Campaign not found' });
-      const cfg = await twilioConfig();
-      if (!cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
-      if (!LeadWhatsApp.reserveSlot(campaign.id)) {
+      const { mode, cfg } = await whatsAppSetup();
+      if (req.body.mode !== undefined && req.body.mode !== mode) {
+        return res.status(409).json({ success: false, message: MODE_CHANGED });
+      }
+      if (mode === 'live' && !cfg) return res.status(400).json({ success: false, message: 'Twilio is not configured' });
+      if (!LeadWhatsApp.reserveSlot(campaign.id, mode)) {
         return res.status(409).json({ success: false, message: 'A WhatsApp send is already running' });
       }
-      const summary = await LeadWhatsApp.startRetry({ campaign, cfg, userId: req.user?.id });
+      const summary = await LeadWhatsApp.startRetry({ campaign, cfg, mode, userId: req.user?.id });
       res.status(202).json({ success: true, data: summary });
     } catch (error) {
       next(error);
@@ -273,8 +290,21 @@ class LeadCampaignController {
 
   async twilioMessages(req, res, next) {
     try {
-      const progress = await LeadWhatsApp.getProgress(req.params.id);
+      const { mode } = await whatsAppSetup();
+      const progress = await LeadWhatsApp.getProgress(req.params.id, mode);
       res.json({ success: true, data: progress });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin only (route). Removes every test-mode result; real messages are never touched.
+  async clearTwilioTestData(req, res, next) {
+    try {
+      if (!(await LeadWhatsApp.clearTestData())) {
+        return res.status(409).json({ success: false, message: 'A WhatsApp send is already running' });
+      }
+      res.json({ success: true, message: 'Test results cleared' });
     } catch (error) {
       next(error);
     }
@@ -282,6 +312,37 @@ class LeadCampaignController {
 }
 
 class LeadTemplateController {
+  // Admin only (route). Only reads from Twilio, so it works in test mode too.
+  async twilioSync(req, res, next) {
+    try {
+      const settings = await AutomationSettings.getAll();
+      const cfg = {
+        accountSid: String(settings.twilio_account_sid || '').trim(),
+        authToken: String(settings.twilio_auth_token || '').trim(),
+      };
+      if (!cfg.accountSid || !cfg.authToken) {
+        return res.status(400).json({ success: false, message: 'Save the Twilio Account SID and Auth Token in Automation Center first' });
+      }
+      let result;
+      try {
+        result = await syncTemplates(cfg, req.user?.id);
+      } catch (error) {
+        if (error.sqlState) throw error; // our database, not Twilio
+        logger.error(`Template sync failed: ${error.code || ''} ${error.message}`);
+        // 502, not Twilio's own 401: the browser logs the user out on a 401.
+        return res.status(502).json({
+          success: false,
+          message: error.httpStatus === 401
+            ? 'Twilio refused the Account SID or Auth Token. Check them in Automation Center.'
+            : 'Could not load templates from Twilio. Nothing was changed; try again in a minute.',
+        });
+      }
+      res.json({ success: true, message: 'Templates synced', data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getAll(req, res, next) {
     try {
       const templates = await LeadTemplate.getAll();

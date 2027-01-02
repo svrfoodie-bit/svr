@@ -7,6 +7,8 @@ const AutomationSettings = require('../models/AutomationSettings.model');
 const Settings = require('../models/Settings.model');
 
 const TWILIO_TIMEOUT_MS = 15000;
+const CONTENT_API = 'https://content.twilio.com/';
+const MAX_CONTENT_PAGES = 100; // 10,000 templates; WhatsApp allows at most 6,000
 // Node/undici surface these when the request never left this machine.
 const BEFORE_DISPATCH_CODES = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'];
 
@@ -136,6 +138,28 @@ class NotificationService {
       errorCode: json.error_code ?? null,
       errorMessage: json.error_message ?? null,
     };
+  }
+
+  /**
+   * List every Content Template with its WhatsApp approval status (read-only).
+   * @returns {Promise<object[]>} Twilio's own records, from all pages
+   */
+  static async listContentTemplates(cfg) {
+    const creds = Buffer.from(`${cfg.accountSid}:${cfg.authToken}`).toString('base64');
+    const items = [];
+    let url = `${CONTENT_API}v1/ContentAndApprovals?PageSize=100`;
+    for (let page = 0; url; page += 1) {
+      // The next link comes from the reply: never send the credentials to another host, and never loop forever.
+      if (!url.startsWith(CONTENT_API) || page >= MAX_CONTENT_PAGES) throw new Error('Unexpected page link in the template list');
+      const json = await NotificationService._twilioRequest(url, {
+        method: 'GET',
+        headers: { Authorization: `Basic ${creds}` },
+      });
+      if (!Array.isArray(json.contents)) throw new Error('Unexpected reply to the template list');
+      items.push(...json.contents);
+      url = json.meta?.next_page_url || null;
+    }
+    return items;
   }
 
   /**

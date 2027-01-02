@@ -10,12 +10,19 @@ const {
 } = require('../services/automationJobs.service');
 const logger = require('../config/logger');
 
+const MASK = '••••••••';
+// Enough to recognise the saved token, never enough to use it.
+const maskToken = (token) => (token.length >= 12 ? `••••${token.slice(-4)}` : MASK);
+const LIVE_NEEDS = ['twilio_account_sid', 'twilio_auth_token', 'twilio_whatsapp_from'];
+
 /* ── Get all settings ──────────────────────────────────────────────────────── */
 exports.getSettings = async (req, res) => {
   try {
     const settings = await AutomationSettings.getAll();
     // Mask Twilio credentials in response
-    if (settings.twilio_auth_token) settings.twilio_auth_token = '••••••••';
+    const isAdmin = req.user?.role === 'Admin';
+    if (settings.twilio_auth_token) settings.twilio_auth_token = isAdmin ? maskToken(settings.twilio_auth_token) : MASK;
+    if (settings.twilio_account_sid && !isAdmin) settings.twilio_account_sid = MASK;
     res.json({ success: true, data: settings });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -33,13 +40,32 @@ exports.saveSettings = async (req, res) => {
       'gst_compile_enabled', 'gst_compile_day_of_month',
       'twilio_account_sid', 'twilio_auth_token',
       'twilio_whatsapp_from', 'twilio_sms_from',
-      'owner_phone',
+      'owner_phone', 'lead_whatsapp_mode',
     ];
 
     const toSave = {};
     for (const key of allowed) {
-      if (req.body[key] !== undefined && req.body[key] !== '••••••••') {
+      if (req.body[key] !== undefined && req.body[key] !== MASK) {
         toSave[key] = req.body[key];
+      }
+    }
+
+    // A blank or masked Auth Token means "keep the saved one".
+    if (toSave.twilio_auth_token !== undefined) {
+      const token = String(toSave.twilio_auth_token ?? '').trim();
+      if (token === '' || token.startsWith('•')) delete toSave.twilio_auth_token;
+      else toSave.twilio_auth_token = token;
+    }
+
+    // Lead Manager WhatsApp: only 'test' or 'live', and live needs the Twilio details to be there.
+    const mode = toSave.lead_whatsapp_mode;
+    if (mode !== undefined && mode !== 'test' && mode !== 'live') {
+      return res.status(400).json({ success: false, message: 'WhatsApp mode must be test or live' });
+    }
+    if (mode === 'live') {
+      const merged = { ...(await AutomationSettings.getAll()), ...toSave };
+      if (LIVE_NEEDS.some((key) => !String(merged[key] || '').trim())) {
+        return res.status(400).json({ success: false, message: 'Add the Twilio details before going live' });
       }
     }
 

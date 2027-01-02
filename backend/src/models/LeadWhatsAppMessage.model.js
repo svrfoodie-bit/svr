@@ -27,6 +27,12 @@ const trunc = (value, max) => (value === null || value === undefined ? null : St
 const placeholders = (list) => list.map(() => '?').join(', ');
 
 class LeadWhatsAppMessage {
+  static get messagesTable() { return 'lead_whatsapp_messages'; }
+  static get attemptsTable() { return 'lead_whatsapp_attempts'; }
+  static get updatesLeads() { return true; }
+  // Only the exact value 'live' gives the live tables, so a mistake can never touch them.
+  static forMode(mode) { return mode === 'live' ? LeadWhatsAppMessage : LeadWhatsAppTestMessage; }
+
   static get STATUSES() { return STATUSES; }
   static get UNKNOWN_CODES() { return UNKNOWN_CODES; }
   static isUnknownCode(code) { return isUnknownCode(code); }
@@ -36,7 +42,7 @@ class LeadWhatsAppMessage {
   // (a) never attempted, so safe to retry
   static async sweepQueued() {
     const [r] = await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'deferred', errorCode = NULL, errorMessage = ? WHERE status = 'queued'`,
+      `UPDATE ${this.messagesTable} SET status = 'deferred', errorCode = NULL, errorMessage = ? WHERE status = 'queued'`,
       ['Interrupted before send']
     );
     return r.affectedRows;
@@ -45,7 +51,7 @@ class LeadWhatsAppMessage {
   // (b) the call may have gone out: unknown outcome
   static async sweepSending() {
     const [r] = await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'failed', errorCode = 'UNKNOWN_OUTCOME', errorMessage = ? WHERE status = 'sending'`,
+      `UPDATE ${this.messagesTable} SET status = 'failed', errorCode = 'UNKNOWN_OUTCOME', errorMessage = ? WHERE status = 'sending'`,
       ['Interrupted — check the Twilio console']
     );
     return r.affectedRows;
@@ -54,7 +60,7 @@ class LeadWhatsAppMessage {
   // (c) accepted by Twilio earlier; their final status still has to be checked
   static async getOldAccepted() {
     const [rows] = await promisePool.query(
-      `SELECT id, campaignId, leadId, twilioSid, twilioStatus FROM lead_whatsapp_messages
+      `SELECT id, campaignId, leadId, twilioSid, twilioStatus FROM ${this.messagesTable}
        WHERE status = 'accepted' AND twilioSid IS NOT NULL ORDER BY id`
     );
     return rows;
@@ -75,7 +81,7 @@ class LeadWhatsAppMessage {
   static async getOwnRows(campaignId, leadIds, contentSids) {
     if (!leadIds.length || !contentSids.length) return [];
     const [rows] = await promisePool.query(
-      `SELECT id, leadId, contentSid, status, errorCode FROM lead_whatsapp_messages
+      `SELECT id, leadId, contentSid, status, errorCode FROM ${this.messagesTable}
        WHERE campaignId = ? AND leadId IN (${placeholders(leadIds)}) AND contentSid IN (${placeholders(contentSids)})`,
       [campaignId, ...leadIds, ...contentSids]
     );
@@ -87,7 +93,7 @@ class LeadWhatsAppMessage {
   static async getBlockedKeys(numbers, contentSids) {
     if (!numbers.length || !contentSids.length) return new Set();
     const [rows] = await promisePool.query(
-      `SELECT DISTINCT toNumber, contentSid FROM lead_whatsapp_messages
+      `SELECT DISTINCT toNumber, contentSid FROM ${this.messagesTable}
        WHERE toNumber IN (${placeholders(numbers)}) AND contentSid IN (${placeholders(contentSids)})
          AND (status IN ('accepted', 'sent') OR (status = 'failed' AND ${isUnknownSql()}))`,
       [...numbers, ...contentSids]
@@ -98,7 +104,7 @@ class LeadWhatsAppMessage {
   // Rule 6: every attempt in the rolling 24 h, including ones that later failed and retries.
   static async getUsedLast24h() {
     const [rows] = await promisePool.query(
-      'SELECT COUNT(*) AS used FROM lead_whatsapp_attempts WHERE attemptedAt >= NOW() - INTERVAL 24 HOUR'
+      `SELECT COUNT(*) AS used FROM ${this.attemptsTable} WHERE attemptedAt >= NOW() - INTERVAL 24 HOUR`
     );
     return Number(rows[0].used) || 0;
   }
@@ -121,7 +127,7 @@ class LeadWhatsAppMessage {
       take('status'),
     ].join(',\n         ');
     const [r] = await promisePool.query(
-      `INSERT INTO lead_whatsapp_messages
+      `INSERT INTO ${this.messagesTable}
          (leadId, campaignId, templateId, contentSid, contentVariables, toNumber, status, errorMessage, createdBy)
        VALUES ?
        ON DUPLICATE KEY UPDATE
@@ -134,7 +140,7 @@ class LeadWhatsAppMessage {
   // Rows this enqueue queued (run start already deferred every older queued row), oldest first.
   static async getQueued(campaignId) {
     const [rows] = await promisePool.query(
-      `SELECT * FROM lead_whatsapp_messages WHERE campaignId = ? AND status = 'queued' ORDER BY id`,
+      `SELECT * FROM ${this.messagesTable} WHERE campaignId = ? AND status = 'queued' ORDER BY id`,
       [campaignId]
     );
     return rows;
@@ -143,7 +149,7 @@ class LeadWhatsAppMessage {
   // Retry candidates: deferred rows and failed rows that are not unknown outcomes.
   static async getRetryable(campaignId) {
     const [rows] = await promisePool.query(
-      `SELECT * FROM lead_whatsapp_messages
+      `SELECT * FROM ${this.messagesTable}
        WHERE campaignId = ? AND (status = 'deferred' OR (status = 'failed' AND ${notUnknownSql()}))
        ORDER BY leadId`,
       [campaignId]
@@ -160,13 +166,13 @@ class LeadWhatsAppMessage {
     try {
       await conn.beginTransaction();
       const [r] = await conn.query(
-        `UPDATE lead_whatsapp_messages SET status = 'sending' WHERE id = ? AND status = 'queued'`, [id]
+        `UPDATE ${this.messagesTable} SET status = 'sending' WHERE id = ? AND status = 'queued'`, [id]
       );
       if (r.affectedRows === 0) {
         await conn.rollback();
         return false;
       }
-      await conn.query('INSERT INTO lead_whatsapp_attempts (messageId) VALUES (?)', [id]);
+      await conn.query(`INSERT INTO ${this.attemptsTable} (messageId) VALUES (?)`, [id]);
       await conn.commit();
       return true;
     } catch (error) {
@@ -179,7 +185,7 @@ class LeadWhatsAppMessage {
 
   static async markAccepted(id, sid, twilioStatus) {
     await promisePool.query(
-      `UPDATE lead_whatsapp_messages
+      `UPDATE ${this.messagesTable}
        SET status = 'accepted', twilioSid = ?, twilioStatus = ?, sentAt = NOW(), errorCode = NULL, errorMessage = NULL
        WHERE id = ?`,
       [sid || null, trunc(twilioStatus, 20), id]
@@ -188,7 +194,7 @@ class LeadWhatsAppMessage {
 
   static async markFailed(id, code, message, twilioStatus = null) {
     await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'failed', errorCode = ?, errorMessage = ?, twilioStatus = COALESCE(?, twilioStatus)
+      `UPDATE ${this.messagesTable} SET status = 'failed', errorCode = ?, errorMessage = ?, twilioStatus = COALESCE(?, twilioStatus)
        WHERE id = ?`,
       [trunc(code, 30), trunc(message, 500), trunc(twilioStatus, 20), id]
     );
@@ -196,14 +202,14 @@ class LeadWhatsAppMessage {
 
   static async markDeferred(id, message) {
     await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'deferred', errorCode = NULL, errorMessage = ? WHERE id = ?`,
+      `UPDATE ${this.messagesTable} SET status = 'deferred', errorCode = NULL, errorMessage = ? WHERE id = ?`,
       [trunc(message, 500), id]
     );
   }
 
   static async markSkipped(id, message) {
     await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'skipped', errorCode = NULL, errorMessage = ? WHERE id = ?`,
+      `UPDATE ${this.messagesTable} SET status = 'skipped', errorCode = NULL, errorMessage = ? WHERE id = ?`,
       [trunc(message, 500), id]
     );
   }
@@ -211,7 +217,7 @@ class LeadWhatsAppMessage {
   // The rest of a campaign's still-queued rows (limit reached, 429, 401, campaign deleted).
   static async deferQueued(campaignId, message) {
     const [r] = await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'deferred', errorCode = NULL, errorMessage = ?
+      `UPDATE ${this.messagesTable} SET status = 'deferred', errorCode = NULL, errorMessage = ?
        WHERE campaignId = ? AND status = 'queued'`,
       [trunc(message, 500), campaignId]
     );
@@ -220,7 +226,7 @@ class LeadWhatsAppMessage {
 
   static async skipQueued(campaignId, message) {
     const [r] = await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'skipped', errorCode = NULL, errorMessage = ?
+      `UPDATE ${this.messagesTable} SET status = 'skipped', errorCode = NULL, errorMessage = ?
        WHERE campaignId = ? AND status = 'queued'`,
       [trunc(message, 500), campaignId]
     );
@@ -229,7 +235,7 @@ class LeadWhatsAppMessage {
 
   static async failQueued(campaignId, code, message) {
     const [r] = await promisePool.query(
-      `UPDATE lead_whatsapp_messages SET status = 'failed', errorCode = ?, errorMessage = ?
+      `UPDATE ${this.messagesTable} SET status = 'failed', errorCode = ?, errorMessage = ?
        WHERE campaignId = ? AND status = 'queued'`,
       [trunc(code, 30), trunc(message, 500), campaignId]
     );
@@ -239,7 +245,7 @@ class LeadWhatsAppMessage {
   // ---- status check -------------------------------------------------------------------------
 
   static async setTwilioStatus(id, twilioStatus) {
-    await promisePool.query('UPDATE lead_whatsapp_messages SET twilioStatus = ? WHERE id = ?', [trunc(twilioStatus, 20), id]);
+    await promisePool.query(`UPDATE ${this.messagesTable} SET twilioStatus = ? WHERE id = ?`, [trunc(twilioStatus, 20), id]);
   }
 
   // Confirmed (or unconfirmed-after-timeout) sent: row, lead and campaign in ONE transaction.
@@ -250,7 +256,7 @@ class LeadWhatsAppMessage {
     try {
       await conn.beginTransaction();
       const [r] = await conn.query(
-        `UPDATE lead_whatsapp_messages SET status = 'sent', twilioStatus = COALESCE(?, twilioStatus), errorCode = NULL, errorMessage = NULL
+        `UPDATE ${this.messagesTable} SET status = 'sent', twilioStatus = COALESCE(?, twilioStatus), errorCode = NULL, errorMessage = NULL
          WHERE id = ? AND status = 'accepted'`,
         [trunc(twilioStatus, 20), row.id]
       );
@@ -258,9 +264,11 @@ class LeadWhatsAppMessage {
         await conn.rollback();
         return false;
       }
-      await conn.query('UPDATE leads SET waSent = 1 WHERE id = ?', [row.leadId]);
-      await conn.query(`UPDATE leads SET status = 'Contacted' WHERE id = ? AND status = 'New'`, [row.leadId]);
-      await LeadCampaign.addSentIdLocked(conn, row.campaignId, row.leadId);
+      if (this.updatesLeads) {
+        await conn.query('UPDATE leads SET waSent = 1 WHERE id = ?', [row.leadId]);
+        await conn.query(`UPDATE leads SET status = 'Contacted' WHERE id = ? AND status = 'New'`, [row.leadId]);
+        await LeadCampaign.addSentIdLocked(conn, row.campaignId, row.leadId);
+      }
       await conn.commit();
       return true;
     } catch (error) {
@@ -277,7 +285,7 @@ class LeadWhatsAppMessage {
   // so a large campaign never hides its problems behind sent rows.
   static async getProgress(campaignId) {
     const [countRows] = await promisePool.query(
-      'SELECT status, COUNT(*) AS n FROM lead_whatsapp_messages WHERE campaignId = ? GROUP BY status',
+      `SELECT status, COUNT(*) AS n FROM ${this.messagesTable} WHERE campaignId = ? GROUP BY status`,
       [campaignId]
     );
     const counts = Object.fromEntries(STATUSES.map((s) => [s, 0]));
@@ -286,7 +294,7 @@ class LeadWhatsAppMessage {
     const [messages] = await promisePool.query(
       `SELECT m.id, m.leadId, l.name AS leadName, m.toNumber, m.status, m.twilioStatus, m.errorCode,
               m.errorMessage, m.twilioSid, m.sentAt, m.createdAt
-       FROM lead_whatsapp_messages m LEFT JOIN leads l ON l.id = m.leadId
+       FROM ${this.messagesTable} m LEFT JOIN leads l ON l.id = m.leadId
        WHERE m.campaignId = ?
        ORDER BY CASE
          WHEN m.status = 'failed' AND ${notUnknownSql('m.errorCode')} THEN 0
@@ -296,6 +304,19 @@ class LeadWhatsAppMessage {
       [campaignId]
     );
     return { counts, messages: messages.map((m) => ({ ...m, leadName: m.leadName ?? null })) };
+  }
+}
+
+// Test mode (spec 0002): the same queries on separate tables; leads and campaigns are never changed.
+class LeadWhatsAppTestMessage extends LeadWhatsAppMessage {
+  static get messagesTable() { return 'lead_whatsapp_test_messages'; }
+  static get attemptsTable() { return 'lead_whatsapp_test_attempts'; }
+  static get updatesLeads() { return false; }
+
+  // Exists only here: live history can't be cleared.
+  static async clearAll() {
+    await promisePool.query(`DELETE FROM ${this.messagesTable}`);
+    await promisePool.query(`DELETE FROM ${this.attemptsTable}`);
   }
 }
 

@@ -358,5 +358,33 @@ suite('lead WhatsApp SQL on a real database (throwaway DB)', () => {
       expect(cleared).toMatchObject({ name: 'T2', twilioContentSid: null, message: 'Hi {{1}}' });
       expect(await LeadTemplate.update(987654, { name: 'x' })).toBeNull();
     });
+
+    test('saveSynced adds, updates, marks removed, and leaves templates without a SID alone (spec 0003)', async () => {
+      const { LeadTemplate } = require('../../src/models/LeadCampaign.model');
+      await q('DELETE FROM lead_templates');
+      const sid = (c) => `HX${c.repeat(32)}`;
+      const mine = await LeadTemplate.create({ name: 'My name', content: 'typed', twilioContentSid: sid('A') });
+      const gone = await LeadTemplate.create({ name: 'Gone', content: 'x', twilioContentSid: sid('b') });
+      const local = await LeadTemplate.create({ name: 'Local', content: 'y' });
+      const list = [
+        { sid: sid('a'), name: 'svr_welcome', content: 'Hello {{1}}', status: 'pending', supported: true },
+        { sid: sid('c'), name: 'offer', content: 'W240 {{1}}', status: 'approved', supported: true },
+        { sid: sid('d'), name: 'card', content: '', status: 'approved', supported: false },
+      ];
+      expect(await LeadTemplate.saveSynced(list, 1)).toEqual({ added: 1, updated: 1, removed: 1 });
+      expect(await LeadTemplate.getById(mine)).toMatchObject({ name: 'My name', content: 'Hello {{1}}', twilioStatus: 'pending' });
+      expect(await LeadTemplate.getById(gone)).toMatchObject({ content: 'x', twilioStatus: 'deleted' });
+      expect(await LeadTemplate.getById(local)).toMatchObject({ content: 'y', twilioStatus: null });
+      expect(await q('SELECT name, twilioStatus FROM lead_templates WHERE twilioContentSid = ?', [sid('c')])).toEqual([{ name: 'offer', twilioStatus: 'approved' }]);
+
+      // Again: nothing is added twice; the approval arrives.
+      list[0].status = 'approved';
+      expect(await LeadTemplate.saveSynced(list, 1)).toMatchObject({ added: 0, updated: 2 });
+      expect((await LeadTemplate.getById(mine)).twilioStatus).toBe('approved');
+
+      // The same SID keeps the status; another SID clears it.
+      expect((await LeadTemplate.update(mine, { name: 'N', twilioContentSid: sid('A') })).twilioStatus).toBe('approved');
+      expect((await LeadTemplate.update(mine, { twilioContentSid: sid('e') })).twilioStatus).toBeNull();
+    });
   });
 });

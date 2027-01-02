@@ -40,9 +40,9 @@ const api = {
   put: (path, body, role = 'User') => request(app).put(`/api/v1${path}`).set(as(role)).send(body),
 };
 
-const template = { id: 1, name: 'Offer', content: 'Hello {{1}}, W240 at {{2}}', message: 'Hello {{1}}, W240 at {{2}}', twilioContentSid: SID };
+const template = { id: 1, name: 'Offer', content: 'Hello {{1}}, W240 at {{2}}', message: 'Hello {{1}}, W240 at {{2}}', twilioContentSid: SID, twilioStatus: 'approved' };
 const campaign = (id, contactIds = [1]) => ({ id, name: `C${id}`, contactIds, sentIds: [] });
-const settings = { twilio_account_sid: 'ACtest', twilio_auth_token: 'tok', twilio_whatsapp_from: 'whatsapp:+14155238886', lead_whatsapp_daily_limit: '250' };
+const settings = { twilio_account_sid: 'ACtest', twilio_auth_token: 'tok', twilio_whatsapp_from: 'whatsapp:+14155238886', lead_whatsapp_daily_limit: '250', lead_whatsapp_mode: 'live' };
 
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) });
 let campaigns;
@@ -184,7 +184,7 @@ describe('AC2 Admin only', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data).toEqual({
       queued: 1, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0 }, deferred: 0,
-      running: true, activeCampaignId: 10, limit: 250, usedLast24h: 0,
+      running: true, activeCampaignId: 10, limit: 250, usedLast24h: 0, mode: 'live',
     });
     await Svc.waitForIdle();
     expect(fake.row(10, 1).status).toBe('sent');
@@ -225,6 +225,25 @@ describe('AC3 not configured / no SID', () => {
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ success: false, message: 'This template has no Twilio Content SID' });
     nothingWritten();
+  });
+
+  test.each(['received', 'pending', 'rejected', 'paused', 'disabled', 'deleted', null])(
+    'a live send of a template with status %s gives 400 and nothing is written (spec 0003 AC4)',
+    async (twilioStatus) => {
+      LeadTemplate.getById.mockResolvedValue({ ...template, twilioStatus });
+      const res = await api.post('/lead-campaigns/10/twilio-send', { templateId: 1, variables: { 2: 'x' } });
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('WhatsApp has not approved this template yet. Click "Sync templates" to check again.');
+      nothingWritten();
+    }
+  );
+
+  test('svr_welcome is sent with the lead name as variable "1" (spec 0003 AC5)', async () => {
+    LeadTemplate.getById.mockResolvedValue({ ...template, name: 'svr_welcome', content: 'Hello {{1}}, welcome to SVR' });
+    expect((await api.post('/lead-campaigns/10/twilio-send', { templateId: 1 })).status).toBe(202);
+    await Svc.waitForIdle();
+    const sent = global.fetch.mock.calls.find(([, opts]) => opts.method === 'POST');
+    expect(new URLSearchParams(sent[1].body).get('ContentVariables')).toBe('{"1":"Ravi"}');
   });
 
   test('checks run in order: campaign, template, SID, variables, configuration', async () => {
@@ -320,7 +339,7 @@ describe('AC17 progress response shape', () => {
     const data = res.body.data;
     expect(data.counts).toEqual({ queued: 0, sending: 0, accepted: 0, sent: 1, failed: 1, skipped: 0, deferred: 1 });
     expect(data).toMatchObject({ running: false, activeCampaignId: null, limit: 250, usedLast24h: 2 });
-    expect(Object.keys(data).sort()).toEqual(['activeCampaignId', 'counts', 'limit', 'messages', 'running', 'usedLast24h']);
+    expect(Object.keys(data).sort()).toEqual(['activeCampaignId', 'counts', 'limit', 'messages', 'mode', 'running', 'usedLast24h']);
     expect(data.messages).toHaveLength(3);
     expect(Object.keys(data.messages[0]).sort()).toEqual([
       'createdAt', 'errorCode', 'errorMessage', 'id', 'leadId', 'leadName', 'sentAt', 'status', 'toNumber', 'twilioSid', 'twilioStatus',

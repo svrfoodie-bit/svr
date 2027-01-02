@@ -54,13 +54,13 @@ const phoneOf = (id) => `+9198765432${String(id).padStart(2, '0')}`;
 
 const sendCampaign = async (campaign, variables = { 2: '₹850/kg' }, tpl = template) => {
   expect(Svc.reserveSlot(campaign.id)).toBe(true);
-  const summary = await Svc.startSend({ campaign, template: tpl, variables, cfg, userId: 9 });
+  const summary = await Svc.startSend({ campaign, template: tpl, variables, cfg, userId: 9, mode: 'live' });
   await Svc.waitForIdle();
   return summary;
 };
 const retryCampaign = async (campaign) => {
   expect(Svc.reserveSlot(campaign.id)).toBe(true);
-  const summary = await Svc.startRetry({ campaign, cfg, userId: 9 });
+  const summary = await Svc.startRetry({ campaign, cfg, userId: 9, mode: 'live' });
   await Svc.waitForIdle();
   return summary;
 };
@@ -139,7 +139,7 @@ describe('AC5 enqueue: phones, names, missing lead', () => {
   test('when nothing is queued the slot is released at once and nothing is active', async () => {
     fake.addLead({ id: 1, phone: null });
     expect(Svc.reserveSlot(10)).toBe(true);
-    const summary = await Svc.startSend({ campaign: addCampaign(10, [1]), template, variables: { 2: 'x' }, cfg, userId: 9 });
+    const summary = await Svc.startSend({ campaign: addCampaign(10, [1]), template, variables: { 2: 'x' }, cfg, userId: 9, mode: 'live' });
     expect(summary).toMatchObject({ queued: 0, running: false, activeCampaignId: null });
     expect(Svc.reserveSlot(11)).toBe(true); // slot is free again
   });
@@ -669,7 +669,7 @@ describe('AC14 run start sweeps', () => {
     statusImpl = async () => reply(200, { status: 'undelivered', error_code: 63016, error_message: 'nope' });
 
     expect(Svc.reserveSlot(5)).toBe(true);
-    const summary = await Svc.startRetry({ campaign: addCampaign(5, [1]), cfg, userId: 9 });
+    const summary = await Svc.startRetry({ campaign: addCampaign(5, [1]), cfg, userId: 9, mode: 'live' });
     expect(summary).toMatchObject({ queued: 0, running: false, activeCampaignId: 5 }); // job holds the slot
     expect(Svc.getRunState(5)).toEqual({ running: false, activeCampaignId: 5 });
     expect(Svc.getRunState(6)).toEqual({ running: false, activeCampaignId: 5 });
@@ -737,7 +737,7 @@ describe('AC15 Retry selection', () => {
 
   test('nothing to retry: zeros, and the slot is released', async () => {
     expect(Svc.reserveSlot(10)).toBe(true);
-    const summary = await Svc.startRetry({ campaign: addCampaign(10, []), cfg, userId: 9 });
+    const summary = await Svc.startRetry({ campaign: addCampaign(10, []), cfg, userId: 9, mode: 'live' });
     expect(summary).toMatchObject({ queued: 0, deferred: 0, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0 }, running: false, activeCampaignId: null });
     expect(Svc.reserveSlot(11)).toBe(true);
   });
@@ -794,7 +794,7 @@ describe('slot', () => {
     jest.spyOn(fake, 'upsertMany').mockRejectedValueOnce(new Error('db down'));
     addLead(1);
     expect(Svc.reserveSlot(10)).toBe(true);
-    await expect(Svc.startSend({ campaign: addCampaign(10, [1]), template, variables: { 2: 'x' }, cfg, userId: 9 })).rejects.toThrow('db down');
+    await expect(Svc.startSend({ campaign: addCampaign(10, [1]), template, variables: { 2: 'x' }, cfg, userId: 9, mode: 'live' })).rejects.toThrow('db down');
     expect(Svc.reserveSlot(11)).toBe(true);
   });
 });

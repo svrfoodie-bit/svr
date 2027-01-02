@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api from '../services/api';
+import { useAuthStore } from '../context/authStore';
 
 const JOB_META = {
   payment_reminder: { label: 'Payment Reminders',  icon: Bell,         color: 'blue',   desc: 'Notify overdue customers via WhatsApp/SMS' },
@@ -43,6 +44,11 @@ const AutomationCenter = () => {
   const [running,  setRunning]    = useState({});
   const [loading,  setLoading]    = useState(true);
   const [showPwd,  setShowPwd]    = useState(false);
+  const [savedToken, setSavedToken] = useState(''); // the saved Auth Token, masked by the server (••••1234)
+  const [savedMode, setSavedMode] = useState('test'); // the WhatsApp mode stored on the server
+  // Only an Admin can change settings or run jobs (the server checks this too).
+  const isAdmin = useAuthStore((state) => state.user?.role) === 'Admin';
+  const mode = settings.lead_whatsapp_mode === 'live' ? 'live' : 'test';
 
   const load = useCallback(async () => {
     try {
@@ -52,7 +58,10 @@ const AutomationCenter = () => {
         api.get('/automation/logs?limit=30'),
         api.get('/automation/gst-snapshot'),
       ]);
-      setSettings(s);
+      // Keep the token box empty: whatever is typed there replaces the saved token.
+      setSettings({ ...s, twilio_auth_token: '' });
+      setSavedToken(s.twilio_auth_token || '');
+      setSavedMode(s.lead_whatsapp_mode === 'live' ? 'live' : 'test');
       setStatus(st);
       setLogs(l);
       setGstSnap(g);
@@ -63,10 +72,14 @@ const AutomationCenter = () => {
   useEffect(() => { load(); }, [load]);
 
   const saveSettings = async () => {
+    if (mode === 'live' && savedMode !== 'live'
+      && !window.confirm('Switch Lead Manager WhatsApp to LIVE?\n\nReal messages will be sent to your leads, and Twilio will charge for them.')) return;
     setSaving(true);
     try {
-      await api.post('/automation/settings', settings);
+      await api.post('/automation/settings', { ...settings, lead_whatsapp_mode: mode });
+      setSavedMode(mode);
       toast.success('Settings saved & jobs reloaded');
+      if (settings.twilio_auth_token) await load(); // shows the new token's last 4 characters
     } catch (err) {
       toast.error(err.message || 'Failed to save');
     } finally { setSaving(false); }
@@ -177,11 +190,13 @@ const AutomationCenter = () => {
                         </p>
                       </div>
                     )}
-                    <button onClick={() => trigger(jobType)} disabled={busy}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white transition-colors ${c.btn} disabled:opacity-50`}>
-                      {busy ? <Loader size={12} className="animate-spin" /> : <Play size={12} />}
-                      Run Now
-                    </button>
+                    {isAdmin && (
+                      <button onClick={() => trigger(jobType)} disabled={busy}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white transition-colors ${c.btn} disabled:opacity-50`}>
+                        {busy ? <Loader size={12} className="animate-spin" /> : <Play size={12} />}
+                        Run Now
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -219,41 +234,69 @@ const AutomationCenter = () => {
 
       {/* ── SETTINGS TAB ─────────────────────────────────────────────────────── */}
       {tab === 'settings' && (
-        <div className="space-y-6">
+        <fieldset disabled={!isAdmin} className="space-y-6 min-w-0">
+          {!isAdmin && (
+            <p className="text-sm text-gray-600 bg-gray-50 border border-gray-200 rounded-xl px-4 py-3">Only an Admin can change these settings.</p>
+          )}
+
+          {/* Lead Manager WhatsApp: test or live */}
+          <Section title="Lead Manager WhatsApp mode" icon={<MessageCircle size={16} />}>
+            <div className="flex flex-wrap gap-3">
+              {[['test', 'Test', 'Nothing is sent. Results are made up.'], ['live', 'Live', 'Real messages, charged by Twilio.']].map(([value, label, note]) => (
+                <label key={value}
+                  className={`flex flex-1 items-start gap-2 min-w-[200px] border rounded-xl px-4 py-3 cursor-pointer ${mode === value ? 'border-primary-600 bg-primary-50' : 'border-gray-200'}`}>
+                  <input type="radio" name="lead_whatsapp_mode" value={value} checked={mode === value}
+                    onChange={() => set('lead_whatsapp_mode', value)} className="mt-1" />
+                  <span>
+                    <span className="block text-sm font-semibold text-gray-800">{label}</span>
+                    <span className="block text-xs text-gray-500">{note}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
+              This is only for Lead Manager. Payment reminders and stock alerts always send real messages when they are on.
+            </p>
+          </Section>
 
           {/* Twilio / Notification Config */}
           <Section title="WhatsApp / SMS (Twilio)" icon={<MessageCircle size={16} />}>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <Field label="Twilio Account SID">
                 <input value={settings.twilio_account_sid || ''} onChange={e => set('twilio_account_sid', e.target.value)}
-                  className="input-field" placeholder="ACxxxxxxxx..." />
+                  className="input-field" placeholder="ACxxxxxxxx..." name="twilio-account-sid" autoComplete="off" />
               </Field>
               <Field label="Twilio Auth Token">
                 <div className="relative">
                   <input type={showPwd ? 'text' : 'password'} value={settings.twilio_auth_token || ''}
                     onChange={e => set('twilio_auth_token', e.target.value)}
-                    className="input-field pr-10" placeholder="Enter token..." />
+                    className="input-field pr-10" name="twilio-auth-token" autoComplete="new-password"
+                    placeholder={savedToken ? `Saved: ${savedToken}` : 'Enter token...'} />
                   <button onClick={() => setShowPwd(p => !p)} className="absolute right-3 top-2.5 text-gray-400 text-xs">
                     {showPwd ? 'Hide' : 'Show'}
                   </button>
                 </div>
+                {savedToken && <p className="text-[10px] text-gray-400 mt-1">Leave empty to keep the saved token</p>}
               </Field>
-              <Field label="WhatsApp From (Twilio sandbox)">
+              <Field label="WhatsApp From (business number)">
                 <input value={settings.twilio_whatsapp_from || ''} onChange={e => set('twilio_whatsapp_from', e.target.value)}
-                  className="input-field" placeholder="whatsapp:+14155238886" />
+                  className="input-field" placeholder="whatsapp:+91XXXXXXXXXX" />
               </Field>
-              <Field label="SMS From (Twilio number)">
+              <Field label="SMS From (optional)">
                 <input value={settings.twilio_sms_from || ''} onChange={e => set('twilio_sms_from', e.target.value)}
                   className="input-field" placeholder="+1415..." />
+                <p className="text-[10px] text-gray-400 mt-1">Leave empty — requires a Twilio SMS number</p>
               </Field>
               <Field label="Owner / Admin Phone (for alerts)">
                 <div className="flex gap-2">
                   <input value={settings.owner_phone || ''} onChange={e => set('owner_phone', e.target.value)}
                     className="input-field flex-1" placeholder="9876543210" />
-                  <button onClick={testNotification}
-                    className="px-3 py-2 bg-green-600 hover:bg-green-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1">
-                    <Phone size={12} /> Test
-                  </button>
+                  {isAdmin && (
+                    <button onClick={testNotification} title="Sends a real message"
+                      className="px-3 py-2 bg-green-600 hover:bg-green-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1">
+                      <Phone size={12} /> Test
+                    </button>
+                  )}
                 </div>
               </Field>
             </div>
@@ -335,14 +378,16 @@ const AutomationCenter = () => {
           </Section>
 
           {/* Save button */}
-          <div className="flex justify-end pt-2">
-            <button onClick={saveSettings} disabled={saving}
-              className="flex items-center gap-2 px-6 py-2.5 bg-primary-600 hover:bg-primary-700 text-white rounded-xl font-semibold text-sm disabled:opacity-50">
-              {saving ? <Loader size={14} className="animate-spin" /> : <Settings size={14} />}
-              Save Settings
-            </button>
-          </div>
-        </div>
+          {isAdmin && (
+            <div className="flex justify-end pt-2">
+              <button onClick={saveSettings} disabled={saving}
+                className="flex items-center gap-2 px-6 py-2.5 bg-primary-600 hover:bg-primary-700 text-white rounded-xl font-semibold text-sm disabled:opacity-50">
+                {saving ? <Loader size={14} className="animate-spin" /> : <Settings size={14} />}
+                Save Settings
+              </button>
+            </div>
+          )}
+        </fieldset>
       )}
 
       {/* ── LOGS TAB ─────────────────────────────────────────────────────────── */}

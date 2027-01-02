@@ -1002,6 +1002,24 @@ const extraPlaceholders = (text) => [...new Set(
   [...String(text || '').matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1]))
 )].filter((n) => n >= 2).sort((a, b) => a - b);
 
+// Twilio calls the lead's name {{1}}; this app shows it as {{name}}.
+const withNameTag = (text) => String(text || '').replace(/\{\{\s*1\s*\}\}/g, '{{name}}');
+
+// WhatsApp approval status, as saved by "Sync templates" (empty = never synced).
+const APPROVAL = {
+  approved:    { label: 'Approved', style: 'bg-green-100 text-green-700' },
+  received:    { label: 'Pending approval', style: 'bg-yellow-100 text-yellow-700' },
+  pending:     { label: 'Pending approval', style: 'bg-yellow-100 text-yellow-700' },
+  rejected:    { label: 'Rejected', style: 'bg-red-100 text-red-700' },
+  paused:      { label: 'Paused by WhatsApp', style: 'bg-red-100 text-red-700' },
+  disabled:    { label: 'Disabled by WhatsApp', style: 'bg-red-100 text-red-700' },
+  deleted:     { label: 'Not in Twilio', style: 'bg-gray-200 text-gray-600' },
+  unsubmitted: { label: 'Not submitted', style: 'bg-gray-200 text-gray-600' },
+  unsupported: { label: 'Not supported', style: 'bg-gray-200 text-gray-600' },
+};
+const approvalOf = (t) => APPROVAL[t.twilioStatus] || { label: 'Not synced', style: 'bg-gray-200 text-gray-600' };
+const isPendingApproval = (t) => !!t.twilioContentSid && ['received', 'pending'].includes(t.twilioStatus);
+
 const hasSendablePhone = (c) => /^91[6-9]\d{9}$/.test(c.normalizedPhone || normalisePhone(c.phone || ''));
 
 const greetingName = (name) => {
@@ -1010,9 +1028,9 @@ const greetingName = (name) => {
 };
 
 const renderTwilioPreview = (text, name, values) =>
-  String(text || '').replace(/\{\{\s*(\d+)\s*\}\}/g, (match, digits) => {
-    const n = Number(digits);
-    if (n === 1) return greetingName(name);
+  withNameTag(text).replace(/\{\{\s*(\d+|name)\s*\}\}/g, (match, key) => {
+    if (key === 'name') return greetingName(name);
+    const n = Number(key);
     return values[n] ? values[n] : match;
   });
 
@@ -1039,7 +1057,7 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
   const isAdmin = useAuthStore((state) => state.user?.role) === 'Admin';
   const [progress, setProgress]     = useState(null);
   const [showModal, setShowModal]   = useState(false);
-  const [templates, setTemplates]   = useState([]);
+  const [allTemplates, setAllTemplates] = useState([]);
   const [templateId, setTemplateId] = useState('');
   const [values, setValues]         = useState({});
   const [busy, setBusy]             = useState(false);
@@ -1076,14 +1094,17 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
     setValues({});
     refresh();
     try {
-      const list = await leadService.getTemplates();
-      const usable = list.filter((t) => t.twilioContentSid);
-      setTemplates(usable);
-      setTemplateId((current) => current || (usable[0] ? String(usable[0].id) : ''));
+      setAllTemplates(await leadService.getTemplates());
     } catch { /* toasted */ }
   };
 
-  const tpl = templates.find((t) => String(t.id) === String(templateId));
+  // Only approved templates can be picked; pending ones are listed but disabled. In test mode, templates
+  // that are not linked to Twilio can be picked too, because nothing is really sent.
+  const mode = progress?.mode;
+  const isTest = mode === 'test';
+  const templates = allTemplates.filter((t) => (t.twilioContentSid ? t.twilioStatus === 'approved' : isTest));
+  const pendingTemplates = allTemplates.filter(isPendingApproval);
+  const tpl = templates.find((t) => String(t.id) === String(templateId)) || templates[0];
   const tplText = tpl ? (tpl.message ?? tpl.content ?? '') : '';
   const numbers = extraPlaceholders(tplText);
   const invalid = numbers.filter((n) => twilioValueError(values[n]));
@@ -1094,7 +1115,7 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
     setBusy(true);
     try {
       const variables = Object.fromEntries(numbers.map((n) => [String(n), String(values[n]).trim()]));
-      const summary = await leadService.twilioSend(campaign.id, tpl.id, variables);
+      const summary = await leadService.twilioSend(campaign.id, tpl.id, variables, mode);
       toast.success(`${summary.queued} queued${summary.deferred ? `, ${summary.deferred} deferred (daily limit)` : ''}`);
       setShowModal(false);
       await refresh();
@@ -1104,8 +1125,18 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
   const retry = async () => {
     setBusy(true);
     try {
-      const summary = await leadService.twilioRetry(campaign.id);
+      const summary = await leadService.twilioRetry(campaign.id, mode);
       toast.success(`${summary.queued} queued for retry`);
+      await refresh();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+
+  const clearTest = async () => {
+    if (!window.confirm('Clear the test results of ALL send groups? Real messages are not affected.')) return;
+    setBusy(true);
+    try {
+      await leadService.clearTwilioTestData();
+      toast.success('Test results cleared');
       await refresh();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
@@ -1128,12 +1159,21 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
           <p className="text-xs text-gray-400">Sends your approved WhatsApp template automatically, about one message per second.</p>
         </div>
         {isAdmin && (
-          <button onClick={openModal} disabled={slotHeld || busy}
+          <button onClick={openModal} disabled={!progress || slotHeld || busy}
             className="flex items-center gap-1.5 px-3 py-2 bg-green-500 hover:bg-green-600 disabled:opacity-40 text-white rounded-xl text-sm font-semibold shrink-0 transition-colors">
-            <Send className="w-4 h-4" /> Send via Twilio
+            <Send className="w-4 h-4" /> {isTest ? 'Send test' : 'Send via Twilio'}
           </button>
         )}
       </div>
+
+      {isTest && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-yellow-800 bg-yellow-100 border border-yellow-300 rounded-lg px-3 py-2">
+          <span><strong>TEST MODE:</strong> no real messages are sent, and your leads are not changed.</span>
+          {isAdmin && messages.length > 0 && (
+            <button onClick={clearTest} disabled={slotHeld || busy} className="font-semibold underline disabled:opacity-40">Clear test results</button>
+          )}
+        </div>
+      )}
 
       {otherSending && (
         <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">Another campaign is sending</p>
@@ -1189,27 +1229,30 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
           <div className="relative bg-white rounded-2xl shadow-2xl p-6 w-full max-w-lg z-10 max-h-[90vh] overflow-y-auto space-y-4">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-lg font-bold text-gray-900">{`Send "${campaign.name}" via Twilio`}</h3>
+                <h3 className="text-lg font-bold text-gray-900">{isTest ? `Send a test to "${campaign.name}"` : `Send "${campaign.name}" via Twilio`}</h3>
                 <p className="text-xs text-gray-500 mt-0.5">{sendableCount} of {members.length} contacts have a valid phone number.</p>
               </div>
               <button onClick={() => setShowModal(false)} className="p-1 text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
             </div>
 
-            {templates.length === 0 ? (
+            {templates.length + pendingTemplates.length === 0 ? (
               <p className="text-sm text-gray-500 bg-gray-50 rounded-xl p-3">
-                No template has a Twilio Content SID yet. Add one to a saved template first.
+                No approved template yet. Go back to the WhatsApp tab and click &quot;Sync templates&quot;.
               </p>
             ) : (
               <>
                 <div>
                   <label className="text-xs font-semibold text-gray-600">Template</label>
-                  <select value={templateId} onChange={(e) => { setTemplateId(e.target.value); setValues({}); }}
+                  <select value={tpl ? tpl.id : ''} onChange={(e) => { setTemplateId(e.target.value); setValues({}); }}
                     className="mt-1 w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-gray-50">
+                    {!tpl && <option value="">No approved template yet</option>}
                     {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    {pendingTemplates.map((t) => <option key={t.id} value={t.id} disabled>{t.name} (Pending approval)</option>)}
                   </select>
+                  {!tpl && <p className="text-xs text-gray-500 mt-1">When WhatsApp approves it, click &quot;Sync templates&quot; on the WhatsApp tab.</p>}
                 </div>
 
-                <p className="text-xs text-gray-500">{"{{1}} is always the lead's name."}</p>
+                {tpl && <p className="text-xs text-gray-500">{"{{name}} is filled in with each contact's name."}</p>}
                 {numbers.map((n) => (
                   <div key={n}>
                     <label className="text-xs font-semibold text-gray-600">{`Value for {{${n}}}`}</label>
@@ -1222,7 +1265,7 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
                   </div>
                 ))}
 
-                <div>
+                {tpl && <div>
                   <p className="text-xs font-semibold text-gray-500 mb-1">Preview (your saved text; Twilio sends the approved version)</p>
                   <div className="bg-[#e5ddd5] rounded-xl p-3">
                     <div className="bg-white rounded-xl rounded-tl-none p-3 shadow-sm">
@@ -1232,10 +1275,12 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
                     </div>
                   </div>
                   {previewLead && <p className="text-xs text-gray-400 mt-1">Shown for {previewLead.name}, the first contact that will be sent.</p>}
-                </div>
+                </div>}
 
                 <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
-                  Each message is billed by Twilio. A number that already received this template is skipped.
+                  {isTest
+                    ? 'Test mode: nothing is sent or billed. Phones ending 0001 to 0004 show different failures; all others are delivered.'
+                    : 'Each message is billed by Twilio. A number that already received this template is skipped.'}
                 </p>
               </>
             )}
@@ -1243,7 +1288,7 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
             <div className="flex gap-3">
               <button onClick={send} disabled={!tpl || invalid.length > 0 || busy || !previewLead}
                 className="flex-1 py-2.5 bg-green-500 hover:bg-green-600 disabled:opacity-40 text-white rounded-xl font-semibold transition-colors">
-                {busy ? 'Starting…' : 'Confirm and send'}
+                {busy ? 'Starting…' : isTest ? 'Run test' : 'Confirm and send'}
               </button>
               <button onClick={() => setShowModal(false)} disabled={busy}
                 className="flex-1 py-2.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-xl font-semibold transition-colors">Cancel</button>
@@ -1427,6 +1472,8 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
   const [showSaveTpl, setShowSaveTpl]   = useState(false);
   const [tplSid, setTplSid]             = useState('');
   const [editingTpl, setEditingTpl]     = useState(null);
+  const [syncing, setSyncing]           = useState(false);
+  const isAdmin = useAuthStore((state) => state.user?.role) === 'Admin';
   const [campaigns, setCampaigns]       = useState([]);
   const [activeCampaign, setActiveCampaign] = useState(null);
   const [groupName, setGroupName]       = useState('');
@@ -1474,13 +1521,22 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
     toast.success('Template saved');
   };
 
+  const syncTemplates = async () => {
+    setSyncing(true);
+    try {
+      const r = await leadService.syncTemplates();
+      setTemplates(await leadService.getTemplates());
+      toast.success(`${r.total} found in Twilio: ${r.added} added, ${r.updated} updated${r.removed ? `, ${r.removed} no longer there` : ''}${r.skipped ? `, ${r.skipped} not supported` : ''}`);
+    } catch { /* toasted */ } finally { setSyncing(false); }
+  };
+
   const saveTemplateEdit = async () => {
-    const { id, name, content, twilioContentSid } = editingTpl;
+    const { id, name, content, twilioContentSid, synced } = editingTpl;
     if (!name.trim()) { toast.error('Enter a template name'); return; }
     const sid = twilioContentSid.trim();
     if (sid && !TWILIO_SID_RE.test(sid)) { toast.error(BAD_TWILIO_SID); return; }
     try {
-      await leadService.updateTemplate(id, { name: name.trim(), content, twilioContentSid: sid });
+      await leadService.updateTemplate(id, { name: name.trim(), twilioContentSid: sid, ...(synced ? {} : { content }) });
       setTemplates(await leadService.getTemplates());
     } catch { return; }
     setEditingTpl(null);
@@ -1577,7 +1633,15 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
         </div>
 
         <div className="bg-white rounded-2xl border border-gray-100 shadow-soft p-4">
-          <h3 className="font-semibold text-gray-800 text-sm mb-3">Saved Templates</h3>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h3 className="font-semibold text-gray-800 text-sm">Saved Templates</h3>
+            {isAdmin && (
+              <button onClick={syncTemplates} disabled={syncing}
+                className="flex items-center gap-1 text-xs text-primary-600 hover:text-primary-700 disabled:opacity-40 font-medium">
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} /> {syncing ? 'Syncing…' : 'Sync templates'}
+              </button>
+            )}
+          </div>
           {templates.length === 0
             ? <p className="text-xs text-gray-400 py-4 text-center">No saved templates yet</p>
             : <div className="space-y-2">
@@ -1585,7 +1649,8 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
                   <div key={t.id} className="p-2.5 bg-gray-50 rounded-xl space-y-2">
                     <input value={editingTpl.name} onChange={(e) => setEditingTpl((c) => ({ ...c, name: e.target.value }))}
                       className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white" />
-                    <textarea value={editingTpl.content} onChange={(e) => setEditingTpl((c) => ({ ...c, content: e.target.value }))} rows={3}
+                    {editingTpl.synced && <p className="text-xs text-gray-500">This text comes from Twilio, so it can&apos;t be changed here.</p>}
+                    <textarea value={editingTpl.content} readOnly={editingTpl.synced} onChange={(e) => setEditingTpl((c) => ({ ...c, content: e.target.value }))} rows={3}
                       className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white resize-none" />
                     <input value={editingTpl.twilioContentSid} onChange={(e) => setEditingTpl((c) => ({ ...c, twilioContentSid: e.target.value }))}
                       placeholder="Twilio Content SID (leave empty to clear)"
@@ -1599,16 +1664,16 @@ const WhatsAppTab = ({ contacts, selectedIds, setSelectedIds, onReload }) => {
                   </div>
                 ) : (
                   <div key={t.id} className="flex items-center gap-2 p-2.5 bg-gray-50 rounded-xl">
-                    <button onClick={() => setTemplate(t.message ?? t.content ?? '')} className="flex-1 text-left">
+                    <button onClick={() => setTemplate(withNameTag(t.message ?? t.content))} className="flex-1 text-left">
                       <p className="text-sm font-medium text-gray-700">
                         {t.name}
                         {t.twilioContentSid && (
-                          <span title={t.twilioContentSid} className="ml-2 px-1.5 py-0.5 bg-green-100 text-green-700 rounded text-[10px] font-semibold align-middle">Twilio</span>
+                          <span title={t.twilioContentSid} className={`ml-2 px-1.5 py-0.5 rounded text-[10px] font-semibold align-middle ${approvalOf(t).style}`}>{approvalOf(t).label}</span>
                         )}
                       </p>
-                      <p className="text-xs text-gray-400 truncate">{t.message ?? t.content ?? ''}</p>
+                      <p className="text-xs text-gray-400 truncate">{withNameTag(t.message ?? t.content)}</p>
                     </button>
-                    <button onClick={() => setEditingTpl({ id: t.id, name: t.name || '', content: t.message ?? t.content ?? '', twilioContentSid: t.twilioContentSid || '' })}
+                    <button onClick={() => setEditingTpl({ id: t.id, name: t.name || '', content: withNameTag(t.message ?? t.content), twilioContentSid: t.twilioContentSid || '', synced: !!t.twilioStatus })}
                       className="p-1 text-gray-400 hover:text-primary-600" title="Edit template">
                       <Edit2 className="w-3.5 h-3.5" />
                     </button>

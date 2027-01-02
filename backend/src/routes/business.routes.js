@@ -264,6 +264,8 @@ router.post('/leads/:id/convert', authenticate, LeadController.convert);
 router.get('/lead-campaigns', authenticate, LeadCampaignController.getAll);
 router.post('/lead-campaigns', authenticate, LeadCampaignController.create);
 router.put('/lead-campaigns/:id/mark-sent', authenticate, LeadCampaignController.markSent);
+// Must stay before /lead-campaigns/:id
+router.delete('/lead-campaigns/twilio-test-data', authenticate, authorize('Admin'), LeadCampaignController.clearTwilioTestData);
 router.delete('/lead-campaigns/:id', authenticate, LeadCampaignController.delete);
 // Twilio WhatsApp sends cost money, so send/retry are Admin-only (first use of authorize).
 router.post('/lead-campaigns/:id/twilio-send', authenticate, authorize('Admin'), LeadCampaignController.twilioSend);
@@ -272,6 +274,7 @@ router.get('/lead-campaigns/:id/twilio-messages', authenticate, LeadCampaignCont
 
 // ==================== LEAD TEMPLATE ROUTES ====================
 router.get('/lead-templates', authenticate, LeadTemplateController.getAll);
+router.post('/lead-templates/twilio-sync', authenticate, authorize('Admin'), LeadTemplateController.twilioSync);
 router.post('/lead-templates', authenticate, LeadTemplateController.create);
 router.put('/lead-templates/:id', authenticate, LeadTemplateController.update);
 router.delete('/lead-templates/:id', authenticate, LeadTemplateController.delete);
@@ -371,11 +374,12 @@ router.put('/grades/:id', authenticate, gradeController.update);
 
 // ==================== AUTOMATION ROUTES ====================
 router.get('/automation/settings',              authenticate, automationController.getSettings);
-router.post('/automation/settings',             authenticate, automationController.saveSettings);
+// These change settings, message customers or change asset values, so they are Admin-only.
+router.post('/automation/settings',             authenticate, authorize('Admin'), automationController.saveSettings);
 router.get('/automation/logs',                  authenticate, automationController.getLogs);
 router.get('/automation/status',                authenticate, automationController.getStatus);
-router.post('/automation/trigger/:jobType',     authenticate, automationController.triggerJob);
-router.post('/automation/test-notification',    authenticate, automationController.testNotification);
+router.post('/automation/trigger/:jobType',     authenticate, authorize('Admin'), automationController.triggerJob);
+router.post('/automation/test-notification',    authenticate, authorize('Admin'), automationController.testNotification);
 router.get('/automation/gst-snapshot',          authenticate, automationController.getLatestGST);
 
 module.exports = router;
