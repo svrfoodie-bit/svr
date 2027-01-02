@@ -6,6 +6,7 @@ process.env.LEAD_WA_STATUS_DELAY_MS = '0';
 jest.mock('../src/config/database', () => ({ promisePool: { query: jest.fn(), getConnection: jest.fn() }, pool: {} }));
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 jest.mock('../src/models/LeadWhatsAppMessage.model', () => require('./helpers/fakeLeadWhatsAppMessage'));
+jest.mock('../src/models/WhatsAppInbox.model', () => ({ getOptedOut: jest.fn(async () => new Set()) })); // nobody replied STOP
 jest.mock('../src/models/AutomationSettings.model', () => ({ get: jest.fn(), getAll: jest.fn() }));
 jest.mock('../src/models/LeadCampaign.model', () => ({
   LeadCampaign: { getById: jest.fn(), delete: jest.fn() },

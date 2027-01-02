@@ -10,6 +10,7 @@ jest.mock('../src/config/database', () => ({
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 // The new model layer is mocked, as the spec's test plan says; the service is the real one (AC13).
 jest.mock('../src/models/LeadWhatsAppMessage.model', () => require('./helpers/fakeLeadWhatsAppMessage'));
+jest.mock('../src/models/WhatsAppInbox.model', () => ({ getOptedOut: jest.fn(async () => new Set()) })); // nobody replied STOP
 jest.mock('../src/models/AutomationSettings.model', () => ({ get: jest.fn(), getAll: jest.fn() }));
 jest.mock('../src/models/LeadCampaign.model', () => ({
   LeadCampaign: { getById: jest.fn(), getAll: jest.fn(), create: jest.fn(), markSent: jest.fn(), delete: jest.fn() },
@@ -65,6 +66,52 @@ beforeEach(() => {
 afterEach(async () => {
   await Svc.waitForIdle();
   Svc.releaseSlot();
+});
+
+describe('people who replied STOP (spec 0003 AC8)', () => {
+  const Inbox = require('../src/models/WhatsAppInbox.model');
+  const STOPPED = new Set(['+919876543210']);
+  const send = () => api.post('/lead-campaigns/10/twilio-send', { templateId: 1, variables: { 2: 'x' } });
+  const posts = () => global.fetch.mock.calls.filter(([, opts]) => opts.method === 'POST').length;
+  afterEach(() => Inbox.getOptedOut.mockImplementation(async () => new Set()));
+
+  test('are skipped on send and on retry, and the others still get the message', async () => {
+    fake.addLead({ id: 2, name: 'Sita', phone: '9876543211' });
+    campaigns.set(10, campaign(10, [1, 2]));
+    Inbox.getOptedOut.mockImplementation(async () => STOPPED);
+    const res = await send();
+    expect(res.body.data).toMatchObject({ queued: 1, skipped: { optedOut: 1 } });
+    await Svc.waitForIdle();
+    expect(posts()).toBe(1);
+    expect(fake.row(10, 1)).toMatchObject({ status: 'skipped', errorMessage: 'Opted out (replied STOP)' });
+    expect(fake.row(10, 2).status).toBe('sent');
+  });
+
+  test('a failed message is not retried after a STOP', async () => {
+    sendImpl = async () => reply(400, { code: 21211, message: 'bad' });
+    await send();
+    await Svc.waitForIdle();
+    expect(fake.row(10, 1).status).toBe('failed');
+    Inbox.getOptedOut.mockImplementation(async () => STOPPED);
+    const res = await api.post('/lead-campaigns/10/twilio-retry', {});
+    expect(res.body.data).toMatchObject({ queued: 0, skipped: { optedOut: 1 } });
+    expect(posts()).toBe(1);
+  });
+
+  test('a STOP that arrives after queueing still blocks the message', async () => {
+    Inbox.getOptedOut.mockImplementationOnce(async () => new Set()).mockImplementation(async () => STOPPED);
+    expect((await send()).body.data.queued).toBe(1);
+    await Svc.waitForIdle();
+    expect(posts()).toBe(0);
+    expect(fake.row(10, 1)).toMatchObject({ status: 'skipped', errorMessage: 'Opted out (replied STOP)' });
+  });
+
+  test('if opt-outs cannot be read, nothing is sent', async () => {
+    Inbox.getOptedOut.mockRejectedValue(new Error('db down'));
+    expect((await send()).status).toBe(500);
+    expect(posts()).toBe(0);
+    expect(Svc.getRunState(10).activeCampaignId).toBeNull();
+  });
 });
 
 const nothingWritten = () => {
@@ -183,7 +230,7 @@ describe('AC2 Admin only', () => {
     expect(res.status).toBe(202);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toEqual({
-      queued: 1, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0 }, deferred: 0,
+      queued: 1, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0, optedOut: 0 }, deferred: 0,
       running: true, activeCampaignId: 10, limit: 250, usedLast24h: 0, mode: 'live',
     });
     await Svc.waitForIdle();

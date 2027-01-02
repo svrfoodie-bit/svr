@@ -1116,7 +1116,7 @@ const TwilioSendPanel = ({ campaign, members, onChanged }) => {
     try {
       const variables = Object.fromEntries(numbers.map((n) => [String(n), String(values[n]).trim()]));
       const summary = await leadService.twilioSend(campaign.id, tpl.id, variables, mode);
-      toast.success(`${summary.queued} queued${summary.deferred ? `, ${summary.deferred} deferred (daily limit)` : ''}`);
+      toast.success(`${summary.queued} queued${summary.deferred ? `, ${summary.deferred} deferred (daily limit)` : ''}${summary.skipped.optedOut ? `, ${summary.skipped.optedOut} skipped (replied STOP)` : ''}`);
       setShowModal(false);
       await refresh();
     } catch { /* toasted */ } finally { setBusy(false); }
@@ -1762,7 +1762,8 @@ const AnalyticsTab = ({ contacts }) => {
 
   const funnel = [
     { label: 'Total Leads',    value: contacts.length },
-    { label: 'Contacted',      value: contacts.filter((c) => ['Contacted', 'Interested', 'Converted'].includes(c.status)).length },
+    { label: 'Contacted',      value: contacts.filter((c) => ['Contacted', 'Replied', 'Interested', 'Converted'].includes(c.status)).length },
+    { label: 'Replied',        value: contacts.filter((c) => ['Replied', 'Interested', 'Converted'].includes(c.status)).length },
     { label: 'Interested',     value: contacts.filter((c) => ['Interested', 'Converted'].includes(c.status)).length },
     { label: 'Converted',      value: contacts.filter((c) => c.status === 'Converted').length },
   ];

@@ -1,7 +1,7 @@
 const { promisePool } = require('../config/database');
 
-// Must match the leads.status ENUM (migration 014) and LEAD_STATUSES in the frontend.
-const LEAD_STATUSES = ['New', 'Contacted', 'Interested', 'Not Interested', 'Converted'];
+// Must match the leads.status ENUM (migration 018) and LEAD_STATUSES in the frontend.
+const LEAD_STATUSES = ['New', 'Contacted', 'Replied', 'Interested', 'Not Interested', 'Converted'];
 
 // Same rules as normalisePhone() in frontend/src/services/leadService.js.
 const normalisePhone = (raw = '') => {

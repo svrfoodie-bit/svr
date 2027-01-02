@@ -35,6 +35,7 @@ const createTables = async () => {
         email VARCHAR(255),
         address TEXT,
         isActive BOOLEAN DEFAULT 1,
+        isDeleted TINYINT(1) DEFAULT 0,
         createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         createdBy INT,
@@ -311,7 +312,7 @@ const createTables = async () => {
         id INT PRIMARY KEY AUTO_INCREMENT,
         name VARCHAR(255),
         phone VARCHAR(20),
-        status ENUM('New', 'Contacted', 'Interested', 'Not Interested', 'Converted') NOT NULL DEFAULT 'New',
+        status ENUM('New', 'Contacted', 'Replied', 'Interested', 'Not Interested', 'Converted') NOT NULL DEFAULT 'New',
         source VARCHAR(100),
         campaignId INT,
         waSent BOOLEAN DEFAULT 0,
@@ -416,6 +417,34 @@ const createTables = async () => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
     console.log('✓ Lead WhatsApp Test Attempts table created');
+
+    // Incoming WhatsApp messages and opt-outs — keep identical to migration 018
+    await promisePool.query(`
+      CREATE TABLE IF NOT EXISTS whatsapp_contacts (
+        phone VARCHAR(20) PRIMARY KEY,
+        name VARCHAR(255) NULL,
+        optedOut TINYINT(1) NOT NULL DEFAULT 0,
+        optedOutAt TIMESTAMP NULL DEFAULT NULL,
+        lastInboundAt TIMESTAMP NULL DEFAULT NULL,
+        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    console.log('✓ WhatsApp Contacts table created');
+
+    await promisePool.query(`
+      CREATE TABLE IF NOT EXISTS whatsapp_messages (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        phone VARCHAR(20) NOT NULL,
+        direction ENUM('inbound','outbound') NOT NULL,
+        body TEXT NULL,
+        mediaUrl VARCHAR(500) NULL,
+        twilioSid VARCHAR(34) NULL,
+        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_wm_twilio_sid (twilioSid),
+        KEY idx_wm_phone (phone, id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    console.log('✓ WhatsApp Messages table created');
 
     // Payment Reconciliations table
     await promisePool.query(`

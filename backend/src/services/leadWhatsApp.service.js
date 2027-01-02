@@ -15,12 +15,14 @@ const { normalisePhone } = require('../models/Lead.model');
 const { LeadCampaign } = require('../models/LeadCampaign.model');
 const TestProvider = require('./leadWhatsAppTestProvider');
 const LeadWhatsAppMessage = require('../models/LeadWhatsAppMessage.model');
+const WhatsAppInbox = require('../models/WhatsAppInbox.model');
 
 const DEFAULT_DAILY_LIMIT = 250;
 const LIMIT_SETTING = 'lead_whatsapp_daily_limit';
 const FINAL_SENT = ['sent', 'delivered', 'read', 'partially_delivered'];
 const FINAL_FAILED = ['failed', 'undelivered', 'canceled'];
 const MAX_STATUS_ERRORS = 3;
+const OPTED_OUT = 'Opted out (replied STOP)';
 const TEST_STATUS_DELAY_MS = 3000; // test mode doesn't need to wait 30 s for a fake result
 // Twilio errors that mean the sender, template or account is wrong, so every lead would fail the same way:
 // account inactive / daily cap, bad From, bad Content SID, template missing / rejected / paused / disabled,
@@ -147,7 +149,7 @@ const runStart = async (msg) => {
  * Writes every row in one upsert and returns the Summary counts (without running / activeCampaignId).
  */
 const enqueue = async (msg, campaign, items, userId) => {
-  const summary = { queued: 0, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0 }, deferred: 0 };
+  const summary = { queued: 0, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0, optedOut: 0 }, deferred: 0 };
   const rows = [];
   const sorted = [...items].sort((a, b) => a.leadId - b.leadId);
   const leadIds = [...new Set(sorted.map((i) => i.leadId))];
@@ -189,12 +191,17 @@ const enqueue = async (msg, campaign, items, userId) => {
     candidates.push({ item, contentVariables, toNumber });
   }
 
-  const blocked = await msg.getBlockedKeys([...new Set(candidates.map((c) => c.toNumber))], sids);
+  const numbers = [...new Set(candidates.map((c) => c.toNumber))];
+  const optedOut = await WhatsAppInbox.getOptedOut(numbers);
+  const blocked = await msg.getBlockedKeys(numbers, sids);
   const seen = new Set();
   const sendable = [];
   for (const c of candidates) { // lowest lead id first, so it wins a duplicate phone inside the batch
     const key = `${c.toNumber}|${c.item.contentSid}`;
-    if (blocked.has(key) || seen.has(key)) {
+    if (optedOut.has(c.toNumber)) {
+      summary.skipped.optedOut += 1;
+      rows.push(base(c.item, { contentVariables: c.contentVariables, toNumber: c.toNumber, status: 'skipped', errorMessage: OPTED_OUT }));
+    } else if (blocked.has(key) || seen.has(key)) {
       summary.skipped.alreadySent += 1;
       rows.push(base(c.item, { contentVariables: c.contentVariables, toNumber: c.toNumber, status: 'skipped', errorMessage: 'Already sent' }));
     } else {
@@ -267,6 +274,11 @@ const sendLoop = async (run) => {
       const [lead] = await msg.getLeadsByIds([row.leadId]);
       if (!lead) {
         await msg.markSkipped(row.id, 'Lead deleted');
+        continue;
+      }
+      // Checked again here, because a STOP can arrive while a long send is running.
+      if ((await WhatsAppInbox.getOptedOut([row.toNumber])).has(row.toNumber)) {
+        await msg.markSkipped(row.id, OPTED_OUT);
         continue;
       }
       if (!(await msg.markSending(row.id))) continue;

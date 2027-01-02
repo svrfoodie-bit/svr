@@ -5,6 +5,7 @@
 const logger = require('../config/logger');
 const AutomationSettings = require('../models/AutomationSettings.model');
 const Settings = require('../models/Settings.model');
+const WhatsAppInbox = require('../models/WhatsAppInbox.model');
 
 const TWILIO_TIMEOUT_MS = 15000;
 const CONTENT_API = 'https://content.twilio.com/';
@@ -201,6 +202,12 @@ class NotificationService {
 
     if (!cfg.accountSid || !cfg.authToken) {
       throw new Error('Twilio credentials not configured in Automation Settings');
+    }
+
+    // Never message someone who replied STOP.
+    const to = `+91${String(phone).replace(/\D/g, '').slice(-10)}`;
+    if ((await WhatsAppInbox.getOptedOut([to])).has(to)) {
+      throw new Error('Not sent: this number replied STOP');
     }
 
     const results = [];

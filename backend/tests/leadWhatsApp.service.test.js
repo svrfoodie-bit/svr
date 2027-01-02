@@ -5,6 +5,7 @@ jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), err
 // The service runs against an in-memory copy of the message model. The real model's SQL is checked
 // further down (with the database mocked) and against a real database in db/leadWhatsApp.db.test.js.
 jest.mock('../src/models/LeadWhatsAppMessage.model', () => require('./helpers/fakeLeadWhatsAppMessage'));
+jest.mock('../src/models/WhatsAppInbox.model', () => ({ getOptedOut: jest.fn(async () => new Set()) })); // nobody replied STOP
 jest.mock('../src/models/AutomationSettings.model', () => ({ get: jest.fn(), getAll: jest.fn() }));
 jest.mock('../src/models/LeadCampaign.model', () => ({
   LeadCampaign: {
@@ -101,7 +102,7 @@ describe('AC5 enqueue: phones, names, missing lead', () => {
     const summary = await sendCampaign(campaign);
 
     expect(summary).toMatchObject({
-      queued: 1, skipped: { noPhone: 2, alreadySent: 0, leadMissing: 1 }, deferred: 0, running: true, activeCampaignId: 10,
+      queued: 1, skipped: { noPhone: 2, alreadySent: 0, leadMissing: 1, optedOut: 0 }, deferred: 0, running: true, activeCampaignId: 10,
       limit: 250, usedLast24h: 0,
     });
     expect(posts()).toHaveLength(1);
@@ -738,7 +739,7 @@ describe('AC15 Retry selection', () => {
   test('nothing to retry: zeros, and the slot is released', async () => {
     expect(Svc.reserveSlot(10)).toBe(true);
     const summary = await Svc.startRetry({ campaign: addCampaign(10, []), cfg, userId: 9, mode: 'live' });
-    expect(summary).toMatchObject({ queued: 0, deferred: 0, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0 }, running: false, activeCampaignId: null });
+    expect(summary).toMatchObject({ queued: 0, deferred: 0, skipped: { noPhone: 0, alreadySent: 0, leadMissing: 0, optedOut: 0 }, running: false, activeCampaignId: null });
     expect(Svc.reserveSlot(11)).toBe(true);
   });
 });
